@@ -15,6 +15,17 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Bounds, px, size};
 
 fn main() {
+    // This binary stays a console-subsystem executable so `--version`,
+    // `--diagnose` and `--help` keep working synchronously from a terminal.
+    // A plain launch (double-click) has no CLI argument; Windows created a
+    // console for it anyway, so hide and release that console before the
+    // window appears. The shell's own console is untouched because this
+    // process only detaches itself.
+    #[cfg(windows)]
+    if std::env::args_os().len() == 1 {
+        hide_own_console();
+    }
+
     // Before anything else: a failure from here on has somewhere to go.
     startup::install_panic_hook();
     startup::init_logging();
@@ -76,4 +87,38 @@ fn main() {
 
             startup::open_workbench(cx, bounds, requested);
         });
+}
+
+
+/// Hide the console Windows allocated for this console-subsystem process, then
+/// detach from it. Doing both matters: hiding avoids a visible flash, detaching
+/// lets the console close instead of staying alive next to the window.
+#[cfg(windows)]
+fn hide_own_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut core::ffi::c_void;
+        fn GetConsoleProcessList(processes: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindow(window: *mut core::ffi::c_void, command: i32) -> i32;
+    }
+    const SW_HIDE: i32 = 0;
+    unsafe {
+        let console = GetConsoleWindow();
+        if console.is_null() {
+            return;
+        }
+        // If a shell is attached, this is the terminal's console, not one
+        // Windows created for a double-click. Leaving it alone keeps the
+        // operator's own window visible; only a console owned solely by this
+        // process is ours to hide and close.
+        let mut processes = [0u32; 2];
+        if GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) <= 1 {
+            ShowWindow(console, SW_HIDE);
+            FreeConsole();
+        }
+    }
 }
