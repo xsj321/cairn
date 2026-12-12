@@ -143,7 +143,8 @@ Key 不在这个文件里。
   内存用 MiB/GiB，并展示 Prometheus 的网络收发速率；抽屉图表标注 Pod 的 requests/limits 位置，
   以及 Node 的 capacity、总 requests 和总 limits 位置。CPU、内存和网络每一行右侧都有展开按钮，
   可查看最近 30 分钟、1 小时、3 小时、8 小时或 12 小时的折线图（默认 1 小时），每 30 秒刷新；
-  每个对象的历史保留 12 小时。Prometheus 速率查询统一使用 1 分钟窗口。没有采集到数据时显示 `—`，
+  每个对象的历史保留 12 小时。可同时展开多张折线图。Pod 图叠加 requests 和 limits；
+  Node 图叠加该节点全部 Pod 的 requests/limits 累加值以及 capacity。Prometheus 速率查询统一使用 1 分钟窗口。没有采集到数据时显示 `—`，
   不伪造 0。
 - 详情抽屉：元数据、标签、容器、conditions、rollout、routing、事件与高亮 YAML。
   **编辑后 Apply** 在 LIVE 上走真实 `PUT`。值可一键复制，`kubectl apply` 留下的
