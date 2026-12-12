@@ -1476,16 +1476,16 @@ impl DetailView {
         let tx_points = metric_points(&history, MetricKind::Tx);
         let (on_expand, on_range) = chart_handlers(cx);
         let cpu_overlays: Vec<ChartOverlay> = [
-            ("requests", p.info, request_cpu),
-            ("limits", p.warning, limit_cpu),
+            ("requests", p.orange, request_cpu),
+            ("limits", p.danger, limit_cpu),
         ]
         .into_iter()
         .filter(|(_, _, value)| *value > 0)
         .map(|(label, color, value)| ChartOverlay { label, color, value })
         .collect();
         let mem_overlays: Vec<ChartOverlay> = [
-            ("requests", p.info, request_mem),
-            ("limits", p.warning, limit_mem),
+            ("requests", p.orange, request_mem),
+            ("limits", p.danger, limit_mem),
         ]
         .into_iter()
         .filter(|(_, _, value)| *value > 0)
@@ -1952,8 +1952,8 @@ impl DetailView {
         let tx_points = metric_points(&history, MetricKind::Tx);
         let (on_expand, on_range) = chart_handlers(cx);
         let cpu_overlays: Vec<ChartOverlay> = [
-            ("requests", p.info, total_request_cpu),
-            ("limits", p.warning, total_limit_cpu),
+            ("requests", p.orange, total_request_cpu),
+            ("limits", p.danger, total_limit_cpu),
             ("capacity", p.success, capacity_cpu),
         ]
         .into_iter()
@@ -1961,8 +1961,8 @@ impl DetailView {
         .map(|(label, color, value)| ChartOverlay { label, color, value })
         .collect();
         let mem_overlays: Vec<ChartOverlay> = [
-            ("requests", p.info, total_request_mem),
-            ("limits", p.warning, total_limit_mem),
+            ("requests", p.orange, total_request_mem),
+            ("limits", p.danger, total_limit_mem),
             ("capacity", p.success, capacity_mem),
         ]
         .into_iter()
@@ -3989,6 +3989,7 @@ fn metric_line(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .max_w(px(76.0))
                         .truncate()
                         .text_size(px(8.5))
                         .text_color(p.text_faint)
@@ -4142,23 +4143,67 @@ fn metric_points(history: &[MetricHistoryPoint], kind: MetricKind) -> Vec<(u64, 
         .collect()
 }
 
-fn chart_toggle(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>) -> AnyElement {
-    let icon_name = if chart.expanded {
-        IconName::ChevronUp
-    } else {
-        IconName::ChevronDown
+fn chart_glyph(color: gpui_kit::Rgba) -> AnyElement {
+    let dot = |left: f32, bottom: f32| {
+        div()
+            .absolute()
+            .left(px(left))
+            .bottom(px(bottom))
+            .w(px(2.0))
+            .h(px(2.0))
+            .rounded(px(1.0))
+            .bg(color)
     };
+    div()
+        .relative()
+        .w(px(13.0))
+        .h(px(13.0))
+        .child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .bottom(px(0.0))
+                .w(px(13.0))
+                .h(px(1.0))
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .bottom(px(0.0))
+                .w(px(1.0))
+                .h(px(13.0))
+                .bg(color),
+        )
+        .child(dot(2.0, 2.0))
+        .child(dot(4.0, 5.0))
+        .child(dot(6.0, 4.0))
+        .child(dot(8.0, 8.0))
+        .child(dot(10.0, 7.0))
+        .child(dot(12.0, 10.0))
+        .into_any_element()
+}
+
+fn chart_toggle(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>) -> AnyElement {
     let on_expand = chart.on_expand.clone();
     let kind = chart.kind;
+    let color = if chart.expanded { p.accent } else { p.text_muted };
     div()
+        .id(SharedString::from(format!("{}-toggle", chart.id)))
+        .flex()
         .flex_shrink_0()
-        .child(icon_button(
-            format!("{}-toggle", chart.id),
-            icon_name,
-            if chart.expanded { "Collapse chart" } else { "Expand chart" },
-            p.text_faint,
-            move |_, window, cx| on_expand(kind, window, cx),
-        ))
+        .items_center()
+        .justify_center()
+        .w(px(26.0))
+        .h(px(26.0))
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .hover(|el| el.bg(p.hover))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            on_expand(kind, window, cx)
+        })
+        .child(chart_glyph(color))
         .into_any_element()
 }
 
@@ -4311,10 +4356,12 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
 }
 
 fn chart_ago(seconds: u64) -> String {
-    if seconds >= 3600 {
+    if seconds < 60 {
+        "now".into()
+    } else if seconds >= 3600 {
         format!("-{}h", seconds / 3600)
     } else {
-        format!("-{}m", (seconds / 60).max(1))
+        format!("-{}m", seconds / 60)
     }
 }
 
@@ -4529,5 +4576,18 @@ mod yaml_tests {
     #[test]
     fn a_non_object_document_is_rejected() {
         assert!(parse_manifest("- one\n- two\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::chart_ago;
+
+    #[test]
+    fn recent_samples_read_as_now_instead_of_minus_one_minute() {
+        assert_eq!(chart_ago(0), "now");
+        assert_eq!(chart_ago(59), "now");
+        assert_eq!(chart_ago(60), "-1m");
+        assert_eq!(chart_ago(3600), "-1h");
     }
 }
