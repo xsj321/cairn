@@ -792,6 +792,7 @@ dependencies = [
  "cairn-ext",
  "cairn-kube",
  "cairn-ui",
+ "chrono",
  "gpui-kit",
  "log",
  "serde_json",

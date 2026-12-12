@@ -11,6 +11,7 @@ cairn-kube = { workspace = true }
 cairn-ui = { workspace = true }
 cairn-ext = { workspace = true }
 cairn-ai = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui-kit = "0.11"
 log = "0.4"
 serde_json = { workspace = true }

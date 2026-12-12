@@ -4214,7 +4214,7 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
         .points
         .iter()
         .filter(|(at, _)| *at >= cutoff)
-        .map(|(at, value)| (chart_ago(now.saturating_sub(*at)), *value))
+        .map(|(at, value)| (chart_time(*at), *value))
         .collect();
     let peak = points
         .iter()
@@ -4355,14 +4355,13 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
         .into_any_element()
 }
 
-fn chart_ago(seconds: u64) -> String {
-    if seconds < 60 {
-        "now".into()
-    } else if seconds >= 3600 {
-        format!("-{}h", seconds / 3600)
-    } else {
-        format!("-{}m", seconds / 60)
-    }
+fn chart_time(at: u64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(at as i64, 0)
+        .single()
+        .map(|time| time.format("%H:%M").to_string())
+        .unwrap_or_else(|| "—".into())
 }
 
 fn kind_format(kind: MetricKind, value: i64) -> String {
@@ -4581,13 +4580,12 @@ mod yaml_tests {
 
 #[cfg(test)]
 mod chart_tests {
-    use super::chart_ago;
+    use super::chart_time;
 
     #[test]
-    fn recent_samples_read_as_now_instead_of_minus_one_minute() {
-        assert_eq!(chart_ago(0), "now");
-        assert_eq!(chart_ago(59), "now");
-        assert_eq!(chart_ago(60), "-1m");
-        assert_eq!(chart_ago(3600), "-1h");
+    fn chart_labels_are_clock_times_not_negative_relative_offsets() {
+        let label = chart_time(1_767_000_000);
+        assert!(label.contains(':'), "expected HH:MM, got {label}");
+        assert!(!label.starts_with('-'), "expected a clock time, got {label}");
     }
 }
