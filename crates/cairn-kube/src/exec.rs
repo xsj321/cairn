@@ -74,6 +74,14 @@ pub fn run(spec: &ExecSpec) -> Result<ExecCredential, String> {
     for (name, value) in &spec.env {
         command.env(name, value);
     }
+    // A GUI process has no console of its own. Without this flag Windows gives
+    // every vendor credential plugin (`aws`, `gcloud`, `kubelogin`, ...) a fresh
+    // console window, which looks like a stray cmd.exe next to Cairn.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
 
     let mut child = command.spawn().map_err(|error| {
         format!(

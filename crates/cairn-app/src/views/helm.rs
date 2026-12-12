@@ -524,12 +524,18 @@ fn helm_command(
 /// Run the CLI and return its combined output. A missing binary is an honest
 /// error - no fallback to editing Secrets by hand, no simulated success.
 fn run_helm(args: &[String]) -> Result<String, String> {
-    let output = Command::new("helm")
-        .args(args)
-        .output()
-        .map_err(|error| {
-            format!("cannot run helm: {error} (is the Helm CLI installed and on PATH?)")
-        })?;
+    let mut command = Command::new("helm");
+    command.args(args);
+    // helm.exe is a console program; a GUI parent must suppress the console it
+    // would otherwise allocate.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().map_err(|error| {
+        format!("cannot run helm: {error} (is the Helm CLI installed and on PATH?)")
+    })?;
     let mut text = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     if !stderr.trim().is_empty() {
