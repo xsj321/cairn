@@ -553,14 +553,12 @@ fn table_row(
 struct Inline {
     text: String,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
-    monospace: Vec<(Range<usize>, SharedString)>,
 }
 
 fn inline(text: &str, p: Palette) -> Inline {
     let mut result = Inline {
         text: String::new(),
         highlights: Vec::new(),
-        monospace: Vec::new(),
     };
     let mut index = 0;
     while index < text.len() {
@@ -595,7 +593,7 @@ fn inline(text: &str, p: Palette) -> Inline {
                         color: Some(p.orange.into()),
                         ..Default::default()
                     },
-                    true,
+                    false,
                 );
                 index += 1 + end + 1;
                 continue;
@@ -646,14 +644,11 @@ fn inline(text: &str, p: Palette) -> Inline {
     result
 }
 
-fn push_styled(inline: &mut Inline, content: &str, style: HighlightStyle, mono: bool) {
+fn push_styled(inline: &mut Inline, content: &str, style: HighlightStyle, _mono: bool) {
     let start = inline.text.len();
     inline.text.push_str(content);
     let end = inline.text.len();
     inline.highlights.push((start..end, style));
-    if mono {
-        inline.monospace.push((start..end, FONT_MONO.into()));
-    }
 }
 
 #[cfg(test)]
