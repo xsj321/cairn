@@ -23,6 +23,7 @@ use cairn_kube::object::jstr;
 use cairn_ui::theme::{FONT_MONO, palette};
 use cairn_ui::widget::{badge, icon, TextBox};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TextSelectionHandle;
 use gpui_kit::{
     AnyElement, App, Entity, Render, ScrollHandle, WeakEntity, Window, div, prelude::*, px,
 };
@@ -49,6 +50,7 @@ pub struct AssistantView {
     question_selected: Vec<BTreeSet<String>>,
     question_inputs: Vec<Entity<TextBox>>,
     scroll: ScrollHandle,
+    text_selection: TextSelectionHandle,
     poll: Option<gpui_kit::Task<()>>,
     pending: Option<String>,
     local_notice: Option<String>,
@@ -185,6 +187,7 @@ impl AssistantView {
             question_selected: Vec::new(),
             question_inputs: Vec::new(),
             scroll: ScrollHandle::new(),
+            text_selection: TextSelectionHandle::new("", cx),
             poll: None,
             pending: std::env::var("CAIRN_AI_PROMPT").ok(),
             local_notice: None,
@@ -964,6 +967,7 @@ impl AssistantView {
         streaming: bool,
         window: &gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
+        text_order: &mut u64,
     ) -> AnyElement {
         let p = palette(cx);
         match message.role {
@@ -1027,6 +1031,8 @@ impl AssistantView {
                                 p,
                                 window,
                                 streaming,
+                                &self.text_selection,
+                                text_order,
                             ))
                             .children(action),
                     )
@@ -1539,11 +1545,12 @@ impl Render for AssistantView {
             .rev()
             .find(|message| message.role == Role::Assistant)
             .map(|message| message.id);
+        let mut text_order = 0u64;
         for message in &state.messages {
             let streaming = state.phase == Phase::Busy
                 && message.role == Role::Assistant
                 && Some(message.id) == streaming_id;
-            rows.push(self.render_message(message, streaming, window, cx));
+            rows.push(self.render_message(message, streaming, window, cx, &mut text_order));
         }
         if state.phase.is_busy() {
             rows.push(

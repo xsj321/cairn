@@ -21,7 +21,7 @@ different is *how it is assembled*, and that difference is visible in daily use:
 |---|---|
 | **Composable by construction** | Every panel, terminal and port-forward is a component fiber with a declared dependency and a reversible teardown. Disable the cluster component and the whole interface retires itself in order; enable it and everything comes back — without restarting the process. |
 | **Low latency by architecture** | Native Rust + GPU rendering, virtualised lists, repaint gated on a version number, and cluster I/O kept off the UI thread. The interface stays responsive while a cluster is slow or unreachable. |
-| **A BYOK AI that can see your cluster** | Bring your own key, pick one of four API protocols, attach real objects with `@`, and let the assistant propose `delete` / `restart` / `scale` as actions you confirm. The key never leaves Windows Credential Manager. |
+| **A BYOK AI that can see your cluster** | Bring your own key, pick one of four API protocols, attach real objects with `@`, and let the assistant propose `delete` / `restart` / `scale` as actions you confirm. Replies support mouse text selection and copy, and every fenced code block has its own Copy button. The key never leaves Windows Credential Manager. |
 
 ---
 
