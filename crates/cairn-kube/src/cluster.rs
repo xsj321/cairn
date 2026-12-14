@@ -43,6 +43,12 @@ impl ClusterInfo {
 
 /// What the connection is doing right now, for the status bar and the cluster
 /// pill. A client that cannot reach its cluster should say so, not look empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncMode {
+    Watch,
+    Polling,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ConnectionStatus {
     pub connected: bool,
@@ -50,6 +56,8 @@ pub struct ConnectionStatus {
     pub synced: usize,
     /// The last error, kept until a sync succeeds again.
     pub error: Option<String>,
+    /// Human-readable data path: watch, polling, or a mix after a fallback.
+    pub sync: String,
 }
 
 impl ConnectionStatus {
@@ -102,6 +110,9 @@ pub struct HandleInner {
     pub info: Mutex<ClusterInfo>,
     pub store: Arc<Store>,
     status: Mutex<ConnectionStatus>,
+    /// Per-kind data path. A proxy that cannot sustain a watch must not be
+    /// reported as streaming.
+    sync_modes: Mutex<HashMap<String, SyncMode>>,
     /// Bumped on every status change so the window can repaint when a
     /// connection succeeds or fails without any object having moved.
     status_rev: AtomicU64,
@@ -147,6 +158,7 @@ impl ClusterHandle {
             info: Mutex::new(info),
             store,
             status: Mutex::new(ConnectionStatus::default()),
+            sync_modes: Mutex::new(HashMap::new()),
             status_rev: AtomicU64::new(0),
             client: Mutex::new(None),
             history: Mutex::new(MetricsHistory::default()),
@@ -394,11 +406,11 @@ impl ClusterHandle {
 
     /// Mark the connection as ready with `synced` objects.
     pub fn mark_connected(&self, synced: usize) {
-        *self.0.status.lock() = ConnectionStatus {
-            connected: true,
-            synced,
-            error: None,
-        };
+        let mut status = self.0.status.lock();
+        status.connected = true;
+        status.synced = synced;
+        status.error = None;
+        drop(status);
         self.0.status_rev.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -406,22 +418,46 @@ impl ClusterHandle {
     /// has usable data; calling that disconnected painted the dot red while a
     /// table full of objects sat behind it. Keep the reason for the status bar.
     pub fn mark_partial(&self, error: impl Into<String>, synced: usize) {
-        *self.0.status.lock() = ConnectionStatus {
-            connected: true,
-            synced,
-            error: Some(error.into()),
-        };
+        let mut status = self.0.status.lock();
+        status.connected = true;
+        status.synced = synced;
+        status.error = Some(error.into());
+        drop(status);
         self.0.status_rev.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Mark the connection as broken, keeping the reason.
     pub fn mark_failed(&self, error: impl Into<String>, synced: usize) {
-        *self.0.status.lock() = ConnectionStatus {
-            connected: false,
-            synced,
-            error: Some(error.into()),
-        };
+        let mut status = self.0.status.lock();
+        status.connected = false;
+        status.synced = synced;
+        status.error = Some(error.into());
+        drop(status);
         self.0.status_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record how one kind is currently kept in sync. A kind that falls back to
+    /// polling stays in that mode until the component reloads: silently
+    /// flipping back would make the status line lie about the active path.
+    pub fn set_sync_mode(&self, kind: &str, mode: SyncMode) {
+        {
+            let mut modes = self.0.sync_modes.lock();
+            modes.insert(kind.to_string(), mode);
+            let watching = modes.values().filter(|m| **m == SyncMode::Watch).count();
+            let polling = modes.len() - watching;
+            let mut status = self.0.status.lock();
+            status.sync = match (watching, polling) {
+                (0, 0) => "initial sync".into(),
+                (watching, 0) => format!("watch · {watching} kinds"),
+                (0, polling) => format!("polling · {polling} kinds"),
+                (watching, polling) => format!("watch {watching} · polling {polling}"),
+            };
+        }
+        self.0.status_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn sync_modes(&self) -> HashMap<String, SyncMode> {
+        self.0.sync_modes.lock().clone()
     }
 
     pub fn shutdown(&self) {
@@ -473,5 +509,20 @@ mod metric_history_tests {
         assert_eq!(points[0].cpu_millis, 125);
         assert_eq!(points[0].memory_mib, 64);
         assert_eq!(points[0].rx_bps, -1);
+    }
+}
+
+#[cfg(test)]
+mod sync_mode_tests {
+    use super::{ClusterHandle, ClusterInfo, SyncMode};
+    use crate::store::Store;
+
+    #[test]
+    fn status_reports_watch_and_polling_honestly() {
+        let handle = ClusterHandle::new(ClusterInfo::demo(), Store::new(), || {});
+        handle.set_sync_mode("Pod", SyncMode::Watch);
+        handle.set_sync_mode("Service", SyncMode::Watch);
+        handle.set_sync_mode("Node", SyncMode::Polling);
+        assert_eq!(handle.status().sync, "watch 2 · polling 1");
     }
 }

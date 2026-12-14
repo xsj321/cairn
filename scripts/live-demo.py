@@ -752,6 +752,15 @@ class Shell:
         return True
 
 
+class QuietServer(ThreadingHTTPServer):
+    """A watch that closes on its timeout is normal, not a server error."""
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -797,6 +806,35 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_watch(self, kind, namespace, resource_version, timeout):
+        """Stream one bounded, newline-delimited watch connection."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        def frame(event):
+            raw = (json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8")
+            self.wfile.write(("%x\r\n" % len(raw)).encode("ascii") + raw + b"\r\n")
+            self.wfile.flush()
+
+        try:
+            with LOCK:
+                items = [item for item in STATE.get(kind, [])
+                         if not namespace or item["metadata"].get("namespace") == namespace]
+            for item in items:
+                frame({"type": "ADDED", "object": item})
+            frame({"type": "BOOKMARK", "object": {"metadata": {"resourceVersion": "demo-rv"}}})
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            # The watcher was closed by the client or the process is shutting
+            # down; that is the normal end of a watch connection.
+            pass
+
     def traffic(self, method, path, note=""):
         auth = "auth" if self.headers.get("Authorization") else "no-auth"
         suffix = " " + note if note else ""
@@ -814,8 +852,10 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
-        path = urlparse(self.path).path.rstrip("/") or "/"
-        self.traffic("GET", path)
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = parse_qs(parsed.query)
+        self.traffic("GET", path, "watch" if query.get("watch") == ["true"] else "")
 
         if path.endswith("/exec") and self.headers.get("Upgrade"):
             return self.websocket_exec(path)
@@ -848,7 +888,6 @@ class Handler(BaseHTTPRequestHandler):
             # api/v1/namespaces/<ns>/pods/<pod>/log
             namespace = parts[3]
             pod = parts[5]
-            query = parse_qs(urlparse(self.path).query)
             container = (query.get("container") or ["app"])[0]
             previous = (query.get("previous") or ["false"])[0] == "true"
             tail = int((query.get("tailLines") or ["200"])[0])
@@ -856,10 +895,17 @@ class Handler(BaseHTTPRequestHandler):
 
         kind, namespace = collection_for(path)
         if kind:
+            if query.get("watch") == ["true"]:
+                timeout = int((query.get("timeoutSeconds") or ["8"])[0])
+                return self.send_watch(kind, namespace, (query.get("resourceVersion") or ["0"])[0], timeout)
             with LOCK:
                 items = [item for item in STATE.get(kind, [])
                          if not namespace or item["metadata"].get("namespace") == namespace]
-            return self.send_json(200, {"kind": kind + "List", "items": items})
+            return self.send_json(200, {
+                "kind": kind + "List",
+                "metadata": {"resourceVersion": "demo-rv"},
+                "items": items,
+            })
 
         # An object GET, or a path Cairn probes but this demo does not model.
         # Answer with an empty collection rather than a 404: a 404 would show up
@@ -963,9 +1009,9 @@ class Handler(BaseHTTPRequestHandler):
         return self._write_object("PUT", True)
 
 
-class Server(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+class Server(QuietServer):
+    """Use the quiet base so client-closed watches do not print tracebacks."""
+    pass
 
 
 def write_kubeconfig(path, port):

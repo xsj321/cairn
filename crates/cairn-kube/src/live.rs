@@ -1,37 +1,60 @@
 //! Keeping a live cluster in sync.
 //!
-//! One pass lists every kind the IDE can render and replaces the local snapshot
-//! of that kind. A pass takes as long as the API server takes; between passes the
-//! loop sleeps. Polling rather than watching is a deliberate simplification: a
-//! list is a single request with an exact answer, and a stuck watch on a flaky
-//! connection is a failure mode this client does not have to model yet.
+//! The first pass lists every kind the IDE can render and records each list's
+//! `resourceVersion`. From then on one watcher per kind applies incremental
+//! events. A `410 Gone` relists before watching again; a kind whose watch is
+//! refused or repeatedly breaks falls back to polling and says so in the
+//! connection status. The watcher threads are owned by this connection and end
+//! when the cluster component is unloaded.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use crate::api::{SYNC_KINDS, api_for};
-use crate::client::KubeClient;
-use crate::cluster::{ClusterHandle, ClusterInfo};
+use crate::client::{ClientError, KubeClient, WatchEvent, WatchEventKind};
+use crate::cluster::{ClusterHandle, ClusterInfo, SyncMode};
 use crate::kubeconfig::KubeContext;
 use crate::object::Resource;
 use crate::store::Store;
 
-/// How long to wait between full passes.
+/// How long to wait between a full pass and a metrics round.
 const INTERVAL: Duration = Duration::from_secs(3);
 /// How long to wait when the cluster is unreachable.
 const BACKOFF: Duration = Duration::from_secs(6);
+/// A watch connection is short-lived: the server closes it at this timeout and
+/// the watcher reconnects from the last event's resource version.
+const WATCH_TIMEOUT: u32 = 8;
+/// How many consecutive watch failures justify a relist, then polling.
+const WATCH_RETRIES: u32 = 3;
 
 /// One full pass over every kind. Returns the object count and the first error.
 /// Exposed so tests can drive a pass without starting a thread.
 pub fn sync_once(client: &KubeClient, store: &Store) -> (usize, Option<String>) {
+    let (total, error, _) = sync_once_with_versions(client, store);
+    (total, error)
+}
+
+/// A full pass that also returns each kind's watch cursor. A kind with no
+/// `resourceVersion` is left in polling mode by the caller.
+fn sync_once_with_versions(
+    client: &KubeClient,
+    store: &Store,
+) -> (usize, Option<String>, HashMap<&'static str, String>) {
     let mut total = 0;
     let mut first_error: Option<String> = None;
+    let mut versions = HashMap::new();
     let custom = crate::api::discovered_kinds();
     for kind in SYNC_KINDS.iter().copied().chain(custom.into_iter()) {
         match sync_kind(client, store, kind) {
-            Ok(count) => total += count,
+            Ok((count, version)) => {
+                total += count;
+                if let Some(version) = version {
+                    versions.insert(kind, version);
+                }
+            }
             Err(error) => {
                 if first_error.is_none() {
                     first_error = Some(error.to_string());
@@ -39,21 +62,164 @@ pub fn sync_once(client: &KubeClient, store: &Store) -> (usize, Option<String>) 
             }
         }
     }
-    (total, first_error)
+    (total, first_error, versions)
 }
 
-fn sync_kind(client: &KubeClient, store: &Store, kind: &'static str) -> Result<usize, crate::client::ClientError> {
-    let api = api_for(kind).ok_or_else(|| {
-        crate::client::ClientError::Config(format!("no API path known for `{kind}`"))
-    })?;
-    let items = client.list(&api.path(None))?;
+/// List one kind and replace its snapshot in a single store version bump.
+fn sync_kind(
+    client: &KubeClient,
+    store: &Store,
+    kind: &'static str,
+) -> Result<(usize, Option<String>), ClientError> {
+    let api = api_for(kind)
+        .ok_or_else(|| ClientError::Config(format!("no API path known for `{kind}`")))?;
+    let (items, version) = client.list_with_resource_version(&api.path(None))?;
     let mut fresh = Vec::with_capacity(items.len());
     for item in items {
         if let Some(resource) = Resource::parse(kind, item) {
             fresh.push(resource);
         }
     }
-    Ok(store.replace_kind(kind, fresh))
+    Ok((store.replace_kind(kind, fresh), version))
+}
+
+/// Apply one watch frame. An unparseable object is a reason to relist, not a
+/// reason to keep a half-updated snapshot.
+fn apply_watch_event(store: &Store, kind: &'static str, event: WatchEvent) -> Result<(), String> {
+    match event.kind {
+        WatchEventKind::Added | WatchEventKind::Modified => {
+            let Some(resource) = Resource::parse(kind, event.object) else {
+                return Err(format!("watch {kind}: object has no resource identity"));
+            };
+            store.upsert(resource);
+        }
+        WatchEventKind::Deleted => {
+            let Some(uid) = event
+                .object
+                .get("metadata")
+                .and_then(|meta| meta.get("uid"))
+                .and_then(|uid| uid.as_str())
+            else {
+                return Err(format!("watch {kind}: deleted object has no uid"));
+            };
+            store.remove(uid);
+        }
+        WatchEventKind::Bookmark => {}
+        WatchEventKind::Error => {
+            return Err(format!("watch {kind}: server sent an error frame"));
+        }
+    }
+    Ok(())
+}
+
+fn apply_watch_batch(
+    store: &Store,
+    kind: &'static str,
+    events: Vec<WatchEvent>,
+    mut version: String,
+) -> Result<String, String> {
+    for event in events {
+        apply_watch_event(store, kind, event.clone())?;
+        if let Some(next) = event.resource_version {
+            version = next;
+        }
+    }
+    Ok(version)
+}
+
+fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
+    let steps = duration.as_millis().div_ceil(100).max(1) as u32;
+    for _ in 0..steps {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// One kind's watcher. The state is local to the thread: no global cursors, no
+/// shared watcher registry, and shutdown is one flag owned by the connection.
+fn watch_kind(
+    handle: ClusterHandle,
+    client: KubeClient,
+    store: Arc<Store>,
+    kind: &'static str,
+    initial_version: String,
+    stop: Arc<AtomicBool>,
+) {
+    let mut version = initial_version;
+    let mut failures = 0u32;
+    let mut announced = false;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(api) = api_for(kind) else { return };
+        let path = api.path(None);
+        match client.watch(&path, &version, WATCH_TIMEOUT, &stop) {
+            Ok(events) => {
+                if !announced {
+                    handle.set_sync_mode(kind, SyncMode::Watch);
+                    announced = true;
+                }
+                failures = 0;
+                match apply_watch_batch(&store, kind, events, version.clone()) {
+                    Ok(next) => version = next,
+                    Err(_) => failures += 1,
+                }
+            }
+            Err(ClientError::Gone(_)) => {
+                // The server no longer buffers from this cursor. Relist before
+                // watching again; incremental events cannot reconstruct it.
+                match sync_kind(&client, &store, kind) {
+                    Ok((_, Some(next))) => {
+                        version = next;
+                        failures = 0;
+                    }
+                    Ok((_, None)) => failures += 1,
+                    Err(_) => failures += 1,
+                }
+            }
+            Err(_) => failures += 1,
+        }
+
+        if failures >= WATCH_RETRIES {
+            match sync_kind(&client, &store, kind) {
+                Ok((_, Some(next))) => {
+                    version = next;
+                    failures = 0;
+                    sleep_interruptible(&stop, Duration::from_secs(1));
+                    continue;
+                }
+                Ok((_, None)) => {
+                    handle.set_sync_mode(kind, SyncMode::Polling);
+                    poll_kind(&client, &store, kind, &stop);
+                    return;
+                }
+                Err(_) => {
+                    failures = 0;
+                    sleep_interruptible(&stop, BACKOFF);
+                }
+            }
+        } else {
+            sleep_interruptible(&stop, Duration::from_secs(1));
+        }
+    }
+}
+
+/// Fallback for an API server or proxy that cannot sustain a watch. Polling is
+/// slower but exact, and the status line says which kinds use it.
+fn poll_kind(client: &KubeClient, store: &Store, kind: &'static str, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        sleep_interruptible(stop, INTERVAL);
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if sync_kind(client, store, kind).is_err() {
+            sleep_interruptible(stop, BACKOFF);
+        }
+    }
 }
 
 /// Fold one round of metrics-server samples onto the objects.
@@ -97,10 +263,7 @@ fn poll_builtin_metrics(handle: &ClusterHandle, client: &KubeClient, store: &Sto
 ///
 /// Everything expensive happens on the worker: resolving credentials (which can
 /// mean running an `exec` plugin and waiting for a cloud token), discovery, and
-/// the first full pass over every kind. Doing that on the caller's thread — as
-/// this function used to — meant the window stopped painting for as long as the
-/// API server took, and forever if the server never answered, because each
-/// request carries its own 30 s read timeout. Progress and failure land on the
+/// the first full pass over every kind. Progress and failure land on the
 /// handle's status, which the status bar already renders.
 pub fn spawn(info: ClusterInfo, context: KubeContext) -> ClusterHandle {
     let store = Store::new();
@@ -165,7 +328,7 @@ fn connect(handle: ClusterHandle, context: KubeContext, store: Arc<Store>, stop:
     }
 
     let probe = client.version();
-    let (synced, error) = sync_once(&client, &store);
+    let (synced, error, versions) = sync_once_with_versions(&client, &store);
     if stop.load(Ordering::Relaxed) {
         return;
     }
@@ -182,30 +345,98 @@ fn connect(handle: ClusterHandle, context: KubeContext, store: Arc<Store>, stop:
         None => handle.mark_connected(synced),
     }
 
+    let mut watchers = Vec::new();
+    let custom = crate::api::discovered_kinds();
+    for kind in SYNC_KINDS.iter().copied().chain(custom.into_iter()) {
+        let Some(version) = versions.get(&kind).cloned() else {
+            handle.set_sync_mode(kind, SyncMode::Polling);
+            let watcher_client = (*client).clone();
+            let watcher_store = store.clone();
+            let watcher_stop = stop.clone();
+            if let Ok(thread) = thread::Builder::new()
+                .name(format!("cairn-poll-{kind}"))
+                .spawn(move || poll_kind(&watcher_client, &watcher_store, kind, &watcher_stop))
+            {
+                watchers.push(thread);
+            }
+            continue;
+        };
+        let watcher_handle = handle.clone();
+        let watcher_client = (*client).clone();
+        let watcher_store = store.clone();
+        let watcher_stop = stop.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("cairn-watch-{kind}"))
+            .spawn(move || {
+                watch_kind(
+                    watcher_handle,
+                    watcher_client,
+                    watcher_store,
+                    kind,
+                    version,
+                    watcher_stop,
+                )
+            });
+        if let Ok(thread) = spawned {
+            watchers.push(thread);
+        }
+    }
+
+    // The object plane now lives in the watchers. This loop keeps the metric
+    // overlay fresh and records usage history at its own cadence.
     while !stop.load(Ordering::Relaxed) {
-        thread::sleep(INTERVAL);
+        sleep_interruptible(&stop, INTERVAL);
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let (synced, error) = sync_once(&client, &store);
         poll_builtin_metrics(&handle, &client, &store);
         handle.record_usage_sample();
-        match error {
-            None => handle.mark_connected(synced),
-            Some(error) => {
-                if synced > 0 {
-                    handle.mark_partial(error, synced);
-                } else {
-                    handle.mark_failed(error, synced);
-                }
-                // Back off a little longer when the cluster is unhappy.
-                for _ in 0..(BACKOFF.as_secs() / INTERVAL.as_secs()) {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    thread::sleep(INTERVAL);
-                }
-            }
+    }
+
+    // Unloading the component sets stop; join so no watcher survives the fiber.
+    for watcher in watchers {
+        let _ = watcher.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn watch_event(kind: WatchEventKind, uid: &str) -> WatchEvent {
+        WatchEvent {
+            kind,
+            object: json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": uid, "namespace": "payments", "uid": uid}
+            }),
+            resource_version: Some(format!("rv-{uid}")),
         }
+    }
+
+    #[test]
+    fn watch_events_mutate_the_indexed_store() {
+        let store = Store::new();
+        let version = apply_watch_batch(
+            &store,
+            "Pod",
+            vec![watch_event(WatchEventKind::Added, "pod-1")],
+            "0".into(),
+        )
+        .unwrap();
+        assert_eq!(version, "rv-pod-1");
+        assert_eq!(store.count("Pod"), 1);
+        assert!(store.get_by("Pod", Some("payments"), "pod-1").is_some());
+
+        apply_watch_batch(
+            &store,
+            "Pod",
+            vec![watch_event(WatchEventKind::Deleted, "pod-1")],
+            version,
+        )
+        .unwrap();
+        assert_eq!(store.count("Pod"), 0);
     }
 }

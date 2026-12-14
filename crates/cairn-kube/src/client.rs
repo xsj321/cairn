@@ -1,12 +1,13 @@
 //! A real Kubernetes API client.
 //!
 //! Reads the same kubeconfig `kubectl` reads, speaks HTTPS with the certificate
-//! authority and the client certificate it finds there, and lists collections as
-//! JSON. Watches are deliberately not implemented: the sync loop below polls,
-//! which is honest about what it does and keeps the failure modes simple.
+//! authority and the client certificate it finds there, and lists or watches
+//! collections as JSON. A watch uses its own short read timeout: an idle stream
+//! closes and reconnects instead of pinning a worker until the caller shuts down.
 
-use std::io::Read as _;
+use std::io::{BufRead, BufReader, Read as _};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
@@ -29,6 +30,9 @@ pub enum ClientError {
     Config(String),
     Transport(String),
     Api(String),
+    /// A watch was started from a resource version the server no longer keeps.
+    /// The caller must relist before watching again.
+    Gone(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -37,11 +41,72 @@ impl std::fmt::Display for ClientError {
             ClientError::Config(what) => write!(f, "configuration: {what}"),
             ClientError::Transport(what) => write!(f, "transport: {what}"),
             ClientError::Api(what) => write!(f, "api: {what}"),
+            ClientError::Gone(what) => write!(f, "api: gone: {what}"),
         }
     }
 }
 
 impl std::error::Error for ClientError {}
+
+/// One event from a Kubernetes watch stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchEventKind {
+    Added,
+    Modified,
+    Deleted,
+    Bookmark,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchEvent {
+    pub kind: WatchEventKind,
+    pub object: Value,
+    pub resource_version: Option<String>,
+}
+
+/// Parse one newline-delimited watch frame. A blank frame is not an event; a
+/// malformed frame is an error because silently dropping it would leave the
+/// local snapshot permanently wrong.
+pub fn parse_watch_frame(line: &str) -> Result<Option<WatchEvent>, ClientError> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(line)
+        .map_err(|error| ClientError::Api(format!("invalid watch frame: {error}")))?;
+    let kind = match value.get("type").and_then(|kind| kind.as_str()) {
+        Some("ADDED") => WatchEventKind::Added,
+        Some("MODIFIED") => WatchEventKind::Modified,
+        Some("DELETED") => WatchEventKind::Deleted,
+        Some("BOOKMARK") => WatchEventKind::Bookmark,
+        Some("ERROR") => WatchEventKind::Error,
+        Some(other) => {
+            return Err(ClientError::Api(format!("unknown watch type `{other}`")));
+        }
+        None => return Err(ClientError::Api("watch frame has no type".into())),
+    };
+    let object = value.get("object").cloned().unwrap_or(Value::Null);
+    let resource_version = object
+        .get("metadata")
+        .and_then(|metadata| metadata.get("resourceVersion"))
+        .and_then(|version| version.as_str())
+        .map(str::to_string);
+    if kind == WatchEventKind::Error {
+        let message = object
+            .get("message")
+            .and_then(|message| message.as_str())
+            .unwrap_or("the API server sent a watch error");
+        return Err(ClientError::Api(format!(
+            "watch error: {message} ({})",
+            object.get("reason").and_then(|r| r.as_str()).unwrap_or("unknown")
+        )));
+    }
+    Ok(Some(WatchEvent {
+        kind,
+        object,
+        resource_version,
+    }))
+}
 
 /// The credential a request carries, and where it came from.
 ///
@@ -176,6 +241,9 @@ pub struct KubeClient {
     base: String,
     auth: Arc<Auth>,
     agent: ureq::Agent,
+    /// Watch connections have a shorter read timeout than ordinary requests:
+    /// an idle stream must end so the worker can reconnect and observe `stop`.
+    watch_agent: ureq::Agent,
     /// The same TLS configuration the agent uses, kept for transports that
     /// cannot go through `ureq` — the WebSocket exec channel needs a raw stream
     /// with the client certificate and the cluster CA already applied.
@@ -191,6 +259,7 @@ impl Clone for KubeClient {
             base: self.base.clone(),
             auth: self.auth.clone(),
             agent: self.agent.clone(),
+            watch_agent: self.watch_agent.clone(),
             tls: self.tls.clone(),
         }
     }
@@ -236,10 +305,20 @@ impl KubeClient {
             None
         };
 
+        let mut watch_builder = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(8))
+            .timeout_read(Duration::from_secs(12))
+            .timeout_write(Duration::from_secs(30))
+            .user_agent("cairn/0.1 (+gpui-watch)");
+        if let Some(tls) = &tls {
+            watch_builder = watch_builder.tls_config(tls.clone());
+        }
+
         Ok(KubeClient {
             base: context.server.trim_end_matches('/').to_string(),
             auth: Arc::new(Auth::new(context, &material)),
             agent: builder.build(),
+            watch_agent: watch_builder.build(),
             tls,
         })
     }
@@ -470,12 +549,102 @@ impl KubeClient {
 
     /// List a collection. Returns the decoded items.
     pub fn list(&self, path: &str) -> Result<Vec<Value>, ClientError> {
+        Ok(self.list_with_resource_version(path)?.0)
+    }
+
+    /// List a collection together with the snapshot's `resourceVersion`, which
+    /// is the cursor a watch must start from. A server that omits it leaves the
+    /// caller in polling mode instead of inventing a cursor.
+    pub fn list_with_resource_version(
+        &self,
+        path: &str,
+    ) -> Result<(Vec<Value>, Option<String>), ClientError> {
         let doc = self.get(path)?;
-        Ok(doc
+        let items = doc
             .get("items")
             .and_then(|items| items.as_array())
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        let version = doc
+            .get("metadata")
+            .and_then(|metadata| metadata.get("resourceVersion"))
+            .and_then(|version| version.as_str())
+            .map(str::to_string);
+        Ok((items, version))
+    }
+
+    /// Read one watch connection. The stream ends on the server's timeout, on
+    /// EOF, or when `stop` is set; each connection is deliberately bounded so a
+    /// flaky stream cannot pin a worker or grow without limit.
+    pub fn watch(
+        &self,
+        path: &str,
+        resource_version: &str,
+        timeout_seconds: u32,
+        stop: &AtomicBool,
+    ) -> Result<Vec<WatchEvent>, ClientError> {
+        let mut url = format!(
+            "{}{}?watch=true&allowWatchBookmarks=true&timeoutSeconds={}&resourceVersion={}",
+            self.base,
+            path,
+            timeout_seconds.clamp(5, 60),
+            encode_segment(resource_version)
+        );
+        if resource_version == "0" {
+            url.push_str("&sendInitialEvents=false");
+        }
+        let response = self.call(|| {
+            self.watch_agent
+                .get(&url)
+                .set("Accept", "application/json")
+                .set("Accept-Encoding", "identity")
+                .call()
+        });
+        let response = match response {
+            Ok(response) => response,
+            Err(ureq::Error::Status(410, response)) => {
+                return Err(ClientError::Gone(format!(
+                    "watch {path}: {}",
+                    snippet(response)
+                )));
+            }
+            Err(ureq::Error::Status(code, response)) => {
+                return Err(self.api_error(code, &format!("watch {path}"), snippet(response)));
+            }
+            Err(error) => {
+                return Err(ClientError::Transport(format!("watch {path}: {error}")));
+            }
+        };
+
+        const MAX_EVENTS: usize = 20_000;
+        let mut events = Vec::new();
+        let mut line = String::new();
+        let mut reader = BufReader::new(response.into_reader());
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            line.clear();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|error| ClientError::Transport(format!("watch {path}: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            if line.len() > MAX_TEXT_BYTES {
+                return Err(ClientError::Transport(format!(
+                    "watch {path}: a frame exceeded {} MiB",
+                    MAX_TEXT_BYTES / (1024 * 1024)
+                )));
+            }
+            if let Some(event) = parse_watch_frame(&line)? {
+                events.push(event);
+                if events.len() >= MAX_EVENTS {
+                    break;
+                }
+            }
+        }
+        Ok(events)
     }
 }
 
@@ -771,7 +940,7 @@ fn decode_text(bytes: Vec<u8>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_text;
+    use super::{ClientError, WatchEventKind, decode_text, parse_watch_frame};
 
     #[test]
     fn invalid_utf8_in_a_log_response_is_not_fatal() {
@@ -786,5 +955,34 @@ mod tests {
     #[test]
     fn valid_utf8_is_unchanged() {
         assert_eq!(decode_text("héllo".as_bytes().to_vec()), "héllo");
+    }
+
+    #[test]
+    fn watch_frames_carry_the_snapshot_cursor() {
+        let frame = r#"{"type":"MODIFIED","object":{"metadata":{"name":"api-0","resourceVersion":"442"}}}"#;
+        let event = parse_watch_frame(frame).unwrap().unwrap();
+        assert_eq!(event.kind, WatchEventKind::Modified);
+        assert_eq!(event.resource_version.as_deref(), Some("442"));
+        assert_eq!(event.object["metadata"]["name"], "api-0");
+    }
+
+    #[test]
+    fn watch_bookmarks_keep_the_cursor_without_an_object_change() {
+        let frame = r#"{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"900"}}}"#;
+        let event = parse_watch_frame(frame).unwrap().unwrap();
+        assert_eq!(event.kind, WatchEventKind::Bookmark);
+        assert_eq!(event.resource_version.as_deref(), Some("900"));
+        assert!(parse_watch_frame(" \n").unwrap().is_none());
+    }
+
+    #[test]
+    fn watch_error_frames_become_honest_errors() {
+        let frame = r#"{"type":"ERROR","object":{"reason":"Expired","message":"too old"}}"#;
+        let error = parse_watch_frame(frame).unwrap_err().to_string();
+        assert!(error.contains("too old"));
+        assert!(matches!(
+            parse_watch_frame("not json"),
+            Err(ClientError::Api(_))
+        ));
     }
 }

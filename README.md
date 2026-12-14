@@ -138,6 +138,10 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   added in Settings, and they are read before `KUBECONFIG` and `~/.kube/config`.
 - API discovery, so CRDs appear in the Catalog next to built-in types and can be listed and
   synced.
+- Per-kind Kubernetes watches with `resourceVersion` cursors, `410 Gone` relist and an honest
+  polling fallback for servers or proxies that cannot sustain a watch. The store indexes objects
+  by identity, kind, namespace, owner and node, so list and relationship queries do not scan the
+  whole snapshot on every repaint.
 - Multi-cluster hotbar: each session is a root context with its own fibers, tabs, drawer and AI
   conversation. Switching is one click and does not reconnect. Extension panels can be pinned
   to the same bar and opened from any section.

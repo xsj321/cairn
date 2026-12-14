@@ -1806,6 +1806,14 @@ impl Cairn {
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .child(name),
                             )
+                            .when(!status.sync.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .text_color(p.text_faint)
+                                        .child(status.sync.clone()),
+                                )
+                            })
                             .when_some(info, |el, info| {
                                 // The one thing a demo must never do is look like a real
                                 // connection. Say which source is feeding every pane.

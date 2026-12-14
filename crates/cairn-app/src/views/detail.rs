@@ -1733,14 +1733,7 @@ impl DetailView {
         let cluster = self.workbench.upgrade().and_then(|wb| wb.read(cx).cluster());
         let mut pods = cluster
             .as_ref()
-            .map(|cluster| {
-                cluster
-                    .store()
-                    .list("Pod", None)
-                    .into_iter()
-                    .filter(|pod| jstr(&pod.raw, "spec.nodeName") == Some(node_name.as_str()))
-                    .collect::<Vec<_>>()
-            })
+            .map(|cluster| cluster.store().pods_by_node(&node_name))
             .unwrap_or_default();
         pods.sort_by(|a, b| a.name.cmp(&b.name));
         let pod_count = pods.len() as i64;

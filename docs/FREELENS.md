@@ -203,16 +203,17 @@ What to borrow, without copying arbitrary React injection:
 ### 3.8 Scale with watches and indexes
 
 Freelens 2.1 added indexes for pods by workload/node/namespace/PVC and replaced store
-scans in list and lookup paths. It watches resources; Cairn polls full lists and
-`Store::get_by` scans every object.
+scans in list and lookup paths. Cairn now does the same for the relationships it uses:
 
-What to borrow:
-
-- A watch per kind with `resourceVersion`, `410 Gone` resync and a bounded event queue;
-  fall back to polling when the API server or a proxy cannot sustain a watch.
-- Indexes for the relationships the UI asks for constantly: pods by owner, pods by node,
-  pods by namespace, objects by path/UID.
-- This is a scalability fix, not a feature: it should be invisible when it works.
+- A watch per kind starts from the list's `resourceVersion`. `410 Gone` relists before
+  watching again; a watch that is refused or breaks repeatedly falls back to polling for
+  that kind, and the status bar reports the real mix.
+- Each watch connection is bounded, and the watcher threads are joined when the cluster
+  component unloads. No watcher state is a global singleton.
+- The store indexes objects by identity, kind, namespace, owner and node. `get_by`, `list`,
+  counts and the node's pod rollup no longer scan the whole snapshot.
+- A PVC-specific relationship index is not implemented yet; namespace and identity cover
+  the current UI paths. This remains a scalability fix rather than a visible feature.
 
 ### 3.9 Small ergonomics compound
 

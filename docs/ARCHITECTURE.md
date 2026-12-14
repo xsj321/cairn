@@ -183,7 +183,7 @@ This chain is the desktop-IDE equivalent of Koishi's "disable a plugin" in paper
 | | simulated cluster `mock.rs` | real cluster `client.rs` + `live.rs` |
 |---|---|---|
 | source | generated in-process, drifts every 1.2 s | kubeconfig → credential (certificate / token / `exec` plugin) → rustls (mTLS) → API server |
-| sync | writes the store directly | a full snapshot per 3 s round (`replace_kind`), backing off 6 s on failure |
+| sync | writes the store directly | one initial list per kind, then per-kind watch streams; `410 Gone` relists; refused/broken watches fall back to polling |
 | types | 22 built in | built-ins plus CRDs discovered from `/api` and `/apis` (`intern`ed into `&'static str`) |
 | writes | mutate the local snapshot (Apply/Create go through `store.upsert`) | DELETE / `/scale` merge-patch / `restartedAt` annotation / rollout undo PUT / `pods/log` GET / create POST / replace PUT |
 | metrics | `tick()` drifts every 1.2 s, writing `metrics.*` and `metrics.containers.<name>` | metrics-server by default, or a provider component; folded onto objects after each sync round (totals plus per container); absent → the cards say why |
@@ -191,6 +191,14 @@ This chain is the desktop-IDE equivalent of Koishi's "disable a plugin" in paper
 
 Both paths are exposed through the same `ClusterHandle` (store + status + optional client), so
 panels, Catalog and the Composition inspector distinguish them in not one line of code.
+
+The live sync plane keeps watch cursors and fallback state local to each per-kind thread; no
+global watcher registry enters the context. `ConnectionStatus.sync` reports the real data path
+(`watch · 24 kinds`, `polling · 2 kinds`, or a mix), so a proxy that refuses a watch is never
+shown as streaming. Shutdown sets one stop flag and joins every watcher: unload really does
+return the connection to zero. The store keeps identity, kind, namespace and Pod relationship
+indexes behind the same lock as the objects, so `get_by`, `list`, node rollups and owner lookups
+no longer scan every object on every repaint.
 
 Credentials are resolved once, before the first request, from whatever the kubeconfig declares:
 a client certificate (relative paths resolved against the kubeconfig's own directory), a bearer

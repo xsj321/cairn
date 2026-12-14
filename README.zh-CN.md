@@ -124,6 +124,9 @@ Key 不在这个文件里。
   token 过期会自动刷新。设置里可以额外指定 kubeconfig 文件，它们先于 `KUBECONFIG`
   与 `~/.kube/config` 读取。
 - API discovery：CRD 与内置类型一起出现在 Catalog 里，可以列出、可以同步。
+- 每种资源独立 Kubernetes watch，带 `resourceVersion` 游标；`410 Gone` 自动重新 list，服务器或
+  代理不支持 watch 时如实降级为轮询。Store 按身份、类型、命名空间、owner 和 node 建索引，
+  列表和关系查询不再每次重绘都扫描整个快照。
 - 多集群热栏：每个会话是一个根上下文，有自己的 fiber、标签页、抽屉与 AI 会话。
   一键切换，不重连。扩展面板可以固定到同一栏，从任何分区直接打开。
 - 一键 **DEMO / LIVE**。顶栏徽标始终标明当前是哪一个，Cairn 不会把模拟数据当作真实数据展示。
