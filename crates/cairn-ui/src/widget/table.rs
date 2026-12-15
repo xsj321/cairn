@@ -210,9 +210,12 @@ where
                         div()
                             .id(SharedString::from(format!("th-resize-{index}")))
                             .absolute()
-                            .right(px(-5.0))
+                            // One quarter of the old 10 px hit strip, so a
+                            // narrow divider does not swallow the header text
+                            // or the neighbouring sort target.
+                            .right(px(-1.25))
                             .top(px(0.0))
-                            .w(px(10.0))
+                            .w(px(2.5))
                             .h(px(HEADER_HEIGHT))
                             .bg(p.border)
                             .cursor(CursorStyle::ResizeLeftRight)

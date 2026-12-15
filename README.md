@@ -159,9 +159,12 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   line left readable. The tab strip has left/right arrows that light up only when the open tabs
   overflow; they scroll the strip a page at a time.
 - Resource tables with columns, sorting, filtering, namespace scoping and per-kind column
-  preferences that survive restarts. Every column has an independent fixed width: dragging one
-  divider never moves another. The detail drawer starts at half the content area; dragging its
-  splitter replaces that default with the operator's own width. The namespace filter is searchable and multi-select, and both topbar
+  preferences that survive restarts. Columns fill the table width by default and scale
+  proportionally with the window and open drawer; the drawer compresses columns and drops
+  secondary ones while keeping Name, Status, CPU, Memory and Age visible. Dragging a column
+  divider changes only that column's share, and the hit strip is a quarter of its old width. The
+  detail drawer starts at half the content area; dragging its splitter replaces that default
+  with the operator's own width. The namespace filter is searchable and multi-select, and both topbar
   menus scroll instead of clipping a long kubeconfig or namespace list.
 - Pod and Node tables and drawers show CPU in millicores (always suffixed `m`, never an unlabelled
   core fraction), memory in MiB/GiB, and network receive/transmit rates from Prometheus. Drawer

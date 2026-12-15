@@ -16,8 +16,10 @@ use std::sync::{Mutex, OnceLock};
 struct Prefs {
     /// Hidden column titles, keyed by resource kind.
     hidden: BTreeMap<String, BTreeSet<String>>,
-    /// Operator-resized column widths, keyed by kind then column title.
-    column_widths: BTreeMap<String, BTreeMap<String, f32>>,
+    /// Operator-resized column shares of the list width, keyed by kind then
+    /// column title. Shares scale with the window and the drawer; an empty map
+    /// for a kind keeps the built-in proportional defaults.
+    column_fractions: BTreeMap<String, BTreeMap<String, f32>>,
     /// Prometheus endpoint for the metrics provider; empty means discovery or
     /// the built-in metrics-server source, depending on `prometheus_auto`.
     prometheus_url: Option<String>,
@@ -41,7 +43,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Prefs {
             hidden: BTreeMap::new(),
-            column_widths: BTreeMap::new(),
+            column_fractions: BTreeMap::new(),
             prometheus_url: None,
             // Automatic discovery is the useful default: without a configured
             // URL, a cluster running the Prometheus Operator should just work.
@@ -165,21 +167,46 @@ fn decode(text: &str) -> Prefs {
             }
         }
     }
-    if let Some(widths) = value.get("column_widths").and_then(|w| w.as_object()) {
+    let custom_fractions = value.get("column_fractions").and_then(|w| w.as_object());
+    if let Some(fractions) = custom_fractions {
+        for (kind, columns) in fractions {
+            let Some(columns) = columns.as_object() else {
+                continue;
+            };
+            let fractions: BTreeMap<String, f32> = columns
+                .iter()
+                .filter_map(|(title, fraction)| {
+                    fraction
+                        .as_f64()
+                        .map(|fraction| (title.clone(), (fraction as f32).clamp(0.02, 0.9)))
+                })
+                .collect();
+            if !fractions.is_empty() {
+                prefs.column_fractions.insert(kind.clone(), fractions);
+            }
+        }
+    } else if let Some(widths) = value.get("column_widths").and_then(|w| w.as_object()) {
+        // Older builds stored pixels. Normalise each kind to shares so the
+        // operator's relative widths survive while new windows can fill.
         for (kind, columns) in widths {
             let Some(columns) = columns.as_object() else {
                 continue;
             };
-            let widths: BTreeMap<String, f32> = columns
+            let pixels: BTreeMap<String, f32> = columns
                 .iter()
                 .filter_map(|(title, width)| {
                     width
                         .as_f64()
-                        .map(|width| (title.clone(), (width as f32).clamp(48.0, 560.0)))
+                        .map(|width| (title.clone(), (width as f32).max(1.0)))
                 })
                 .collect();
-            if !widths.is_empty() {
-                prefs.column_widths.insert(kind.clone(), widths);
+            let total: f32 = pixels.values().sum();
+            if total > 0.0 {
+                let shares = pixels
+                    .into_iter()
+                    .map(|(title, width)| (title, (width / total).clamp(0.02, 0.9)))
+                    .collect();
+                prefs.column_fractions.insert(kind.clone(), shares);
             }
         }
     }
@@ -208,15 +235,15 @@ fn encode(prefs: &Prefs) -> String {
         serde_json::Value::Object(columns),
     );
     let mut widths = serde_json::Map::new();
-    for (kind, columns) in &prefs.column_widths {
+    for (kind, columns) in &prefs.column_fractions {
         let mut entry = serde_json::Map::new();
-        for (title, width) in columns {
-            entry.insert(title.clone(), serde_json::json!(width));
+        for (title, fraction) in columns {
+            entry.insert(title.clone(), serde_json::json!(fraction));
         }
         widths.insert(kind.clone(), serde_json::Value::Object(entry));
     }
     document.insert(
-        "column_widths".into(),
+        "column_fractions".into(),
         serde_json::Value::Object(widths),
     );
     if let Some(url) = &prefs.prometheus_url {
@@ -431,20 +458,31 @@ pub fn set_column_hidden(kind: &str, title: &str, hidden: bool) {
     save(&prefs);
 }
 
-pub fn column_widths(kind: &str) -> BTreeMap<String, f32> {
+pub fn column_fractions(kind: &str) -> BTreeMap<String, f32> {
     store()
         .lock()
-        .map(|prefs| prefs.column_widths.get(kind).cloned().unwrap_or_default())
+        .map(|prefs| prefs.column_fractions.get(kind).cloned().unwrap_or_default())
         .unwrap_or_default()
 }
 
-pub fn set_column_width(kind: &str, title: &str, width: f32) {
+pub fn set_column_fractions(kind: &str, fractions: &BTreeMap<String, f32>) {
     let Ok(mut prefs) = store().lock() else {
         return;
     };
-    let entry = prefs.column_widths.entry(kind.to_string()).or_default();
-    entry.insert(title.to_string(), width.clamp(48.0, 560.0));
+    let entry: BTreeMap<String, f32> = fractions
+        .iter()
+        .map(|(title, fraction)| (title.clone(), fraction.clamp(0.02, 0.9)))
+        .collect();
+    pref_fractions_replace(&mut prefs, kind, entry);
     save(&prefs);
+}
+
+fn pref_fractions_replace(prefs: &mut Prefs, kind: &str, entry: BTreeMap<String, f32>) {
+    if entry.is_empty() {
+        prefs.column_fractions.remove(kind);
+    } else {
+        prefs.column_fractions.insert(kind.to_string(), entry);
+    }
 }
 
 pub fn reset_columns(kind: &str) {
@@ -452,7 +490,7 @@ pub fn reset_columns(kind: &str) {
         return;
     };
     prefs.hidden.remove(kind);
-    prefs.column_widths.remove(kind);
+    prefs.column_fractions.remove(kind);
     save(&prefs);
 }
 
@@ -463,7 +501,7 @@ mod tests {
     #[test]
     fn preferences_round_trip() {
         let prefs = decode(
-            r#"{"columns":{"Deployment":["Labels","Images"]},"prometheus_url":"http://localhost:9090","prometheus_auto":false,"kubeconfig_files":["C:////kube////team.yaml"],"pinned":["acme.hello/board"],"detail_width":580,"ai_width":520,"column_widths":{"Pod":{"Name":280,"CPU":90}}}"#,
+            r#"{"columns":{"Deployment":["Labels","Images"]},"prometheus_url":"http://localhost:9090","prometheus_auto":false,"kubeconfig_files":["C:////kube////team.yaml"],"pinned":["acme.hello/board"],"detail_width":580,"ai_width":520,"column_fractions":{"Pod":{"Name":0.7,"CPU":0.3}}}"#,
         );
         assert_eq!(
             prefs.prometheus_url.as_deref(),
@@ -474,8 +512,8 @@ mod tests {
         assert!(prefs.pinned.contains("acme.hello/board"));
         assert_eq!(prefs.detail_width, 580.0);
         assert_eq!(prefs.ai_width, 520.0);
-        assert_eq!(prefs.column_widths["Pod"]["Name"], 280.0);
-        assert_eq!(prefs.column_widths["Pod"]["CPU"], 90.0);
+        assert_eq!(prefs.column_fractions["Pod"]["Name"], 0.7);
+        assert_eq!(prefs.column_fractions["Pod"]["CPU"], 0.3);
         assert_eq!(
             prefs.hidden.get("Deployment").map(|set| set.len()),
             Some(2)
@@ -491,7 +529,7 @@ mod tests {
         assert!(!again.prometheus_auto);
         assert_eq!(again.detail_width, 580.0);
         assert_eq!(again.ai_width, 520.0);
-        assert_eq!(again.column_widths["Pod"]["Name"], 280.0);
+        assert_eq!(again.column_fractions["Pod"]["Name"], 0.7);
     }
 
     #[test]

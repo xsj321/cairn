@@ -606,12 +606,13 @@ impl Render for HelmView {
         };
         let ai = workbench.ai_width_for(viewport_width);
         drop(workbench);
-        let available = viewport_width
+        let available = (viewport_width
             - (cairn_ui::theme::RAIL_WIDTH + cairn_ui::theme::SIDEBAR_WIDTH)
             - drawer
             - ai
-            - 8.0;
-        let all_columns = vec![
+            - 8.0)
+            .max(280.0);
+        let mut all_columns = vec![
             TableColumn::new("Release", 150.0),
             TableColumn::new("Status", 90.0),
             TableColumn::new("Chart", 120.0),
@@ -620,27 +621,15 @@ impl Render for HelmView {
             TableColumn::new("Revision", 64.0).numeric(),
             TableColumn::new("Updated", 100.0),
         ];
-        let mut used = 0.0;
-        let mut visible = 0usize;
-        for (index, column) in all_columns.iter().enumerate() {
-            let width = if column.flex { 150.0 } else { column.width };
-            if index > 0 && used + width > available {
-                break;
-            }
-            used += width;
-            visible += 1;
+        // Helm has seven compact columns; scale them proportionally to fill
+        // the list instead of dropping them behind a narrow drawer.
+        let total: f32 = all_columns.iter().map(|column| column.width).sum();
+        let scale = available / total;
+        for column in &mut all_columns {
+            column.width *= scale;
         }
-        let visible = visible.max(2).min(all_columns.len());
-        let columns = Arc::new(all_columns.into_iter().take(visible).collect::<Vec<_>>());
-        let rows = Arc::new(
-            self.rows
-                .iter()
-                .map(|row| Row {
-                    id: row.id.clone(),
-                    cells: row.cells.iter().take(visible).cloned().collect(),
-                })
-                .collect::<Vec<_>>(),
-        );
+        let columns = Arc::new(all_columns);
+        let rows = self.rows.clone();
         let selected = self.selected.clone();
         let list = cx.entity().downgrade();
         let count = self.releases.len();
