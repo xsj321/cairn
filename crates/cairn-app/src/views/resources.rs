@@ -380,7 +380,7 @@ fn table_columns(
         .iter()
         .enumerate()
         .filter(|(index, column)| *index == 0 || !hidden.contains(column.title))
-        .map(|(index, column)| {
+        .map(|(_index, column)| {
             let width = widths
                 .get(column.title)
                 .copied()
@@ -390,12 +390,8 @@ fn table_columns(
             if column.sort_key.is_some() {
                 tc = tc.numeric();
             }
-            // The identity column flexes only until the operator gives it an
-            // explicit width; otherwise resizing Name would change state with
-            // no visible effect.
-            if index == 0 && !widths.contains_key(column.title) {
-                tc = tc.flexible();
-            }
+            // Every column owns its width. No flex column absorbs the space a
+            // drag gives up, so resizing one column never moves another.
             tc
         })
         .collect()
@@ -463,8 +459,26 @@ impl Render for ResourceListView {
         // second /scale_factor here — that used to drop columns on high-DPI
         // displays and to keep them dropped after the window was maximized.
         let viewport = window.viewport_size();
-        let available: f32 = f32::from(viewport.width)
+        let viewport_width = f32::from(viewport.width);
+        let (drawer, ai) = self
+            .workbench
+            .upgrade()
+            .map(|workbench| {
+                let workbench = workbench.read(cx);
+                (
+                    if workbench.has_drawer() {
+                        workbench.drawer_width_for(viewport_width)
+                    } else {
+                        0.0
+                    },
+                    workbench.ai_width_for(viewport_width),
+                )
+            })
+            .unwrap_or((0.0, 0.0));
+        let available: f32 = viewport_width
             - (cairn_ui::theme::RAIL_WIDTH + cairn_ui::theme::SIDEBAR_WIDTH)
+            - drawer
+            - ai
             - 8.0;
         let mut used = 0.0;
         let mut visible_columns = 0usize;
@@ -663,4 +677,20 @@ impl Render for ResourceListView {
 
 fn kind_api(kind: &str) -> &'static str {
     cairn_kube::kind_info(kind).map(|k| k.api).unwrap_or("v1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::table_columns;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn every_column_has_an_independent_fixed_width() {
+        let columns = table_columns("Pod", &BTreeSet::new(), &BTreeMap::new());
+        assert!(columns.len() > 4);
+        assert!(columns.iter().all(|column| !column.flex));
+        assert!(columns.iter().all(|column| column.width <= 160.0));
+        assert_eq!(columns[0].title, "Name");
+        assert_eq!(columns[0].width, 150.0);
+    }
 }

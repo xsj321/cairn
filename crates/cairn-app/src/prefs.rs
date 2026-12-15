@@ -29,8 +29,11 @@ struct Prefs {
     kubeconfig_files: Vec<String>,
     /// Extension panels pinned to the hotbar, keyed `extension/panel`.
     pinned: BTreeSet<String>,
-    /// Width of the detail drawer in logical pixels.
+    /// Width of the detail drawer in logical pixels, used only after the
+    /// operator has dragged the splitter. Until then the drawer starts at half
+    /// the content area, which is the usable default on any window size.
     detail_width: f32,
+    detail_auto: bool,
     ai_width: f32,
 }
 
@@ -46,6 +49,7 @@ impl Default for Prefs {
             kubeconfig_files: Vec::new(),
             pinned: BTreeSet::new(),
             detail_width: DEFAULT_DETAIL_WIDTH,
+            detail_auto: true,
             ai_width: DEFAULT_AI_WIDTH,
         }
     }
@@ -123,6 +127,12 @@ fn decode(text: &str) -> Prefs {
         .and_then(|width| width.as_f64())
         .map(|width| (width as f32).clamp(320.0, 900.0))
         .unwrap_or(DEFAULT_DETAIL_WIDTH);
+    // A width written by an older build was necessarily the result of a drag;
+    // keep it. A file with the new flag honours the 50 percent default.
+    prefs.detail_auto = value
+        .get("detail_auto")
+        .and_then(|auto| auto.as_bool())
+        .unwrap_or(value.get("detail_width").is_none());
     prefs.ai_width = value
         .get("ai_width")
         .and_then(|width| width.as_f64())
@@ -232,6 +242,7 @@ fn encode(prefs: &Prefs) -> String {
         );
     }
     document.insert("ai_width".into(), serde_json::json!(prefs.ai_width));
+    document.insert("detail_auto".into(), serde_json::json!(prefs.detail_auto));
     document.insert(
         "detail_width".into(),
         serde_json::json!(prefs.detail_width),
@@ -351,7 +362,15 @@ pub fn set_detail_width(width: f32) {
         return;
     };
     prefs.detail_width = width.clamp(MIN_DETAIL_WIDTH, 900.0);
+    prefs.detail_auto = false;
     save(&prefs);
+}
+
+pub fn detail_auto() -> bool {
+    store()
+        .lock()
+        .map(|prefs| prefs.detail_auto)
+        .unwrap_or(true)
 }
 
 pub fn ai_width() -> f32 {

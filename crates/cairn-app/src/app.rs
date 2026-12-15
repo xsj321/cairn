@@ -103,6 +103,9 @@ pub struct Cairn {
     /// Width of the drawer, remembered across runs. Dragging the left edge
     /// changes it; the content area takes the space back.
     detail_width: f32,
+    /// True until the operator drags the splitter. An automatic drawer starts
+    /// at half the content area instead of a fixed pixel width.
+    detail_auto: bool,
     /// Mouse-down origin and the width it started from, while a drag is active.
     drawer_drag: Option<(f32, f32)>,
     /// AI dock width, dragged from its left edge and remembered across runs.
@@ -143,6 +146,38 @@ fn ai_max_width(viewport: f32, sidebar_open: bool) -> f32 {
 /// The widest the drawer may get without squeezing the table away. The rail,
 /// the sidebar and the AI dock are all outside the content area, so they all
 /// come off the viewport first; 360 px is the minimum left for the table.
+fn ai_dock_width(viewport: f32, ai_open: bool, preferred: f32) -> f32 {
+    if !ai_open {
+        return 0.0;
+    }
+    preferred.min(ai_max_width(viewport, true))
+}
+
+/// The drawer's default is half of the content area, not a fixed pixel value.
+/// The operator's drag is the only thing that replaces it with a stored width.
+fn drawer_width(
+    viewport: f32,
+    sidebar_open: bool,
+    ai_open: bool,
+    ai_preferred: f32,
+    detail_width: f32,
+    detail_auto: bool,
+) -> f32 {
+    let sidebar = if sidebar_open {
+        cairn_ui::theme::SIDEBAR_WIDTH
+    } else {
+        0.0
+    };
+    let ai = ai_dock_width(viewport, ai_open, ai_preferred);
+    let content = viewport - cairn_ui::theme::RAIL_WIDTH - sidebar - ai;
+    let max = drawer_max_width(viewport, sidebar_open, ai_open);
+    if detail_auto {
+        (content * 0.5).clamp(crate::prefs::MIN_DETAIL_WIDTH, max)
+    } else {
+        detail_width.clamp(crate::prefs::MIN_DETAIL_WIDTH, max)
+    }
+}
+
 fn drawer_max_width(viewport: f32, sidebar_open: bool, ai_open: bool) -> f32 {
     let sidebar = if sidebar_open {
         cairn_ui::theme::SIDEBAR_WIDTH
@@ -366,6 +401,7 @@ impl Cairn {
             menu: Menu::None,
             detail: None,
             detail_width: crate::prefs::detail_width(),
+            detail_auto: crate::prefs::detail_auto(),
             drawer_drag: None,
             ai_width: crate::prefs::ai_width(),
             ai_drag: None,
@@ -843,6 +879,28 @@ impl Cairn {
         self.workspace.cluster()
     }
 
+    pub fn has_drawer(&self) -> bool {
+        self.detail.is_some()
+    }
+
+    /// Width the drawer occupies at the given viewport, including its automatic
+    /// 50 percent default. Lists subtract this so their visible columns match
+    /// the space they actually have.
+    pub fn drawer_width_for(&self, viewport: f32) -> f32 {
+        drawer_width(
+            viewport,
+            self.sidebar_open,
+            self.ai_open,
+            self.ai_width,
+            self.detail_width,
+            self.detail_auto,
+        )
+    }
+
+    pub fn ai_width_for(&self, viewport: f32) -> f32 {
+        ai_dock_width(viewport, self.ai_open, self.ai_width)
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.workspace.runtime.refresh_all();
         self.last_version = 0;
@@ -859,11 +917,14 @@ impl Cairn {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
-        let width = self.detail_width.min(drawer_max_width(
+        let width = drawer_width(
             f32::from(window.viewport_size().width),
             self.sidebar_open,
             self.ai_open,
-        ));
+            self.ai_width,
+            self.detail_width,
+            self.detail_auto,
+        );
         let handle = div()
             .id("drawer-resize")
             .absolute()
@@ -886,6 +947,17 @@ impl Cairn {
                     // press does not leave the OS selection popup over the
                     // splitter while it is being dragged.
                     window.focus(&this.focus, cx);
+                    if this.detail_auto {
+                        this.detail_width = drawer_width(
+                            f32::from(window.viewport_size().width),
+                            this.sidebar_open,
+                            this.ai_open,
+                            this.ai_width,
+                            this.detail_width,
+                            true,
+                        );
+                        this.detail_auto = false;
+                    }
                     this.drawer_drag =
                         Some((f32::from(event.position.x), this.detail_width));
                     cx.notify();
@@ -3102,8 +3174,24 @@ fn kind_color_for(kind: &TabKind, p: cairn_ui::Palette) -> gpui_kit::Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::{dedupe_session_title, palette_match_score};
+    use super::{dedupe_session_title, drawer_width, palette_match_score};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn an_automatic_drawer_takes_half_the_content_area() {
+        let viewport = 1440.0;
+        let width = drawer_width(viewport, true, false, 420.0, 440.0, true);
+        let content = viewport
+            - cairn_ui::theme::RAIL_WIDTH
+            - cairn_ui::theme::SIDEBAR_WIDTH;
+        assert_eq!(width, content * 0.5);
+    }
+
+    #[test]
+    fn a_dragged_drawer_keeps_its_own_width() {
+        let width = drawer_width(1440.0, true, false, 420.0, 512.0, false);
+        assert_eq!(width, 512.0);
+    }
 
     #[test]
     fn duplicate_session_titles_get_an_ordinal() {

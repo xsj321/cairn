@@ -597,17 +597,28 @@ impl Render for HelmView {
         // is logical already; dividing by the display scale would undercount
         // the available width on high-DPI screens.
         let viewport = window.viewport_size();
-        let available = f32::from(viewport.width)
+        let viewport_width = f32::from(viewport.width);
+        let workbench = wb.read(cx);
+        let drawer = if workbench.has_drawer() {
+            workbench.drawer_width_for(viewport_width)
+        } else {
+            0.0
+        };
+        let ai = workbench.ai_width_for(viewport_width);
+        drop(workbench);
+        let available = viewport_width
             - (cairn_ui::theme::RAIL_WIDTH + cairn_ui::theme::SIDEBAR_WIDTH)
+            - drawer
+            - ai
             - 8.0;
         let all_columns = vec![
-            TableColumn::new("Release", 180.0).flexible(),
-            TableColumn::new("Status", 110.0),
-            TableColumn::new("Chart", 140.0),
-            TableColumn::new("Version", 80.0).numeric(),
-            TableColumn::new("Namespace", 100.0),
-            TableColumn::new("Revision", 70.0).numeric(),
-            TableColumn::new("Updated", 120.0),
+            TableColumn::new("Release", 150.0),
+            TableColumn::new("Status", 90.0),
+            TableColumn::new("Chart", 120.0),
+            TableColumn::new("Version", 70.0).numeric(),
+            TableColumn::new("Namespace", 92.0),
+            TableColumn::new("Revision", 64.0).numeric(),
+            TableColumn::new("Updated", 100.0),
         ];
         let mut used = 0.0;
         let mut visible = 0usize;

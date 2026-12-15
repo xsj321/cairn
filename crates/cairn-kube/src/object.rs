@@ -504,102 +504,102 @@ fn int_field(v: &Value, path: &str) -> String {
 }
 
 static POD_COLUMNS: &[Column] = &[
-    Column::text("Name", 220.0, name),
-    Column::text("Namespace", 120.0, namespace),
+    Column::text("Name", 150.0, name),
+    Column::text("Namespace", 92.0, namespace),
     Column::text("Ready", 60.0, pod_ready),
-    Column::text("Status", 130.0, pod_status),
-    Column::numeric("Restarts", 72.0, |v| pod_restarts(v).to_string(), pod_restarts),
-    Column::numeric("CPU", 72.0, format_cpu_cell, pod_cpu),
-    Column::numeric("Memory", 84.0, format_mem_cell, pod_mem),
-    Column::numeric("Net In", 92.0, net_rx, |v| {
+    Column::text("Status", 100.0, pod_status),
+    Column::numeric("Restarts", 60.0, |v| pod_restarts(v).to_string(), pod_restarts),
+    Column::numeric("CPU", 60.0, format_cpu_cell, pod_cpu),
+    Column::numeric("Memory", 68.0, format_mem_cell, pod_mem),
+    Column::numeric("Net In", 68.0, net_rx, |v| {
         jint(v, "metrics.network_rx_bps").unwrap_or(0)
     }),
-    Column::numeric("Net Out", 92.0, net_tx, |v| {
+    Column::numeric("Net Out", 68.0, net_tx, |v| {
         jint(v, "metrics.network_tx_bps").unwrap_or(0)
     }),
-    Column::text("Ports", 110.0, pod_ports),
-    Column::text("Node", 128.0, pod_node),
-    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+    Column::text("Ports", 82.0, pod_ports),
+    Column::text("Node", 104.0, pod_node),
+    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
 ];
 
 static DEPLOYMENT_COLUMNS: &[Column] = &[
-    Column::text("Name", 220.0, name),
-    Column::text("Namespace", 120.0, namespace),
-    Column::text("Ready", 80.0, deployment_ready),
-    Column::numeric("Up-to-date", 84.0, |v| {
+    Column::text("Name", 150.0, name),
+    Column::text("Namespace", 92.0, namespace),
+    Column::text("Ready", 60.0, deployment_ready),
+    Column::numeric("Up-to-date", 72.0, |v| {
         int_field(v, "status.updatedReplicas")
     }, |v| jint(v, "status.updatedReplicas").unwrap_or(0)),
-    Column::numeric("Available", 84.0, |v| {
+    Column::numeric("Available", 72.0, |v| {
         int_field(v, "status.availableReplicas")
     }, |v| jint(v, "status.availableReplicas").unwrap_or(0)),
-    Column::text("Image", 200.0, |v| {
+    Column::text("Image", 150.0, |v| {
         jstr(v, "spec.template.spec.containers.0.image")
             .unwrap_or("—")
             .to_string()
     }),
-    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
 ];
 
 static INGRESS_COLUMNS: &[Column] = &[
-    Column::text("Name", 260.0, name),
-    Column::text("Namespace", 120.0, namespace),
-    Column::text("Class", 140.0, ingress_class),
-    Column::text("Status", 160.0, simple_status),
-    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+    Column::text("Name", 156.0, name),
+    Column::text("Namespace", 92.0, namespace),
+    Column::text("Class", 104.0, ingress_class),
+    Column::text("Status", 96.0, simple_status),
+    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
 ];
 
 static SERVICE_COLUMNS: &[Column] = &[
-    Column::text("Name", 220.0, name),
-    Column::text("Namespace", 120.0, namespace),
-    Column::text("Type", 100.0, svc_type),
-    Column::text("Cluster IP", 120.0, |v| {
+    Column::text("Name", 150.0, name),
+    Column::text("Namespace", 92.0, namespace),
+    Column::text("Type", 84.0, svc_type),
+    Column::text("Cluster IP", 104.0, |v| {
         jstr(v, "spec.clusterIP").unwrap_or("—").to_string()
     }),
-    Column::text("Ports", 110.0, svc_ports),
-    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+    Column::text("Ports", 82.0, svc_ports),
+    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
 ];
 
 static NODE_COLUMNS: &[Column] = &[
-    Column::text("Name", 240.0, name),
-    Column::text("Status", 100.0, node_status),
-    Column::text("Roles", 120.0, node_roles),
-    Column::text("Version", 120.0, |v| {
+    Column::text("Name", 150.0, name),
+    Column::text("Status", 88.0, node_status),
+    Column::text("Roles", 100.0, node_roles),
+    Column::text("Version", 96.0, |v| {
         jstr(v, "status.nodeInfo.kubeletVersion")
             .unwrap_or("—")
             .to_string()
     }),
-    Column::text("Kernel", 130.0, |v| {
+    Column::text("Kernel", 104.0, |v| {
         jstr(v, "status.nodeInfo.kernelVersion")
             .unwrap_or("—")
             .to_string()
     }),
-    Column::numeric("CPU", 72.0, format_cpu_cell, pod_cpu),
-    Column::numeric("Memory", 84.0, format_mem_cell, pod_mem),
-    Column::numeric("Net In", 92.0, net_rx, |v| {
+    Column::numeric("CPU", 60.0, format_cpu_cell, pod_cpu),
+    Column::numeric("Memory", 68.0, format_mem_cell, pod_mem),
+    Column::numeric("Net In", 68.0, net_rx, |v| {
         jint(v, "metrics.network_rx_bps").unwrap_or(0)
     }),
-    Column::numeric("Net Out", 92.0, net_tx, |v| {
+    Column::numeric("Net Out", 68.0, net_tx, |v| {
         jint(v, "metrics.network_tx_bps").unwrap_or(0)
     }),
-    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
 ];
 
 static EVENT_COLUMNS: &[Column] = &[
     Column::text("Type", 90.0, |v| {
         jstr(v, "type").unwrap_or("Normal").to_string()
     }),
-    Column::text("Reason", 130.0, |v| {
+    Column::text("Reason", 100.0, |v| {
         jstr(v, "reason").unwrap_or("—").to_string()
     }),
-    Column::text("Object", 180.0, |v| {
+    Column::text("Object", 140.0, |v| {
         let kind = jstr(v, "involvedObject.kind").unwrap_or("");
         let name = jstr(v, "involvedObject.name").unwrap_or("");
         format!("{kind}/{name}")
     }),
-    Column::text("Message", 380.0, |v| {
+    Column::text("Message", 260.0, |v| {
         jstr(v, "message").unwrap_or("").to_string()
     }),
-    Column::numeric("Age", 60.0, |v| {
+    Column::numeric("Age", 52.0, |v| {
         let last = jstr(v, "lastTimestamp")
             .or_else(|| jstr(v, "eventTime"))
             .and_then(parse_rfc3339)
@@ -613,9 +613,9 @@ static EVENT_COLUMNS: &[Column] = &[
 ];
 
 static CONFIG_COLUMNS: &[Column] = &[
-    Column::text("Name", 300.0, name),
-    Column::text("Namespace", 120.0, namespace),
-    Column::numeric("Keys", 56.0, |v| {
+    Column::text("Name", 156.0, name),
+    Column::text("Namespace", 92.0, namespace),
+    Column::numeric("Keys", 52.0, |v| {
         v.get("data")
             .and_then(|d| d.as_object())
             .map(|m| m.len().to_string())
@@ -626,63 +626,63 @@ static CONFIG_COLUMNS: &[Column] = &[
             .map(|m| m.len() as i64)
             .unwrap_or(0)
     }),
-    Column::text("Type", 160.0, |v| {
+    Column::text("Type", 104.0, |v| {
         jstr(v, "type").unwrap_or("Opaque").to_string()
     }),
-    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
 ];
 
 static PVC_COLUMNS: &[Column] = &[
-    Column::text("Name", 220.0, name),
-    Column::text("Namespace", 120.0, namespace),
-    Column::text("Status", 110.0, simple_status),
-    Column::text("Capacity", 90.0, |v| {
+    Column::text("Name", 150.0, name),
+    Column::text("Namespace", 92.0, namespace),
+    Column::text("Status", 88.0, simple_status),
+    Column::text("Capacity", 80.0, |v| {
         jstr(v, "status.capacity.storage").unwrap_or("—").to_string()
     }),
-    Column::text("Class", 110.0, |v| {
+    Column::text("Class", 88.0, |v| {
         jstr(v, "spec.storageClassName").unwrap_or("—").to_string()
     }),
-    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
 ];
 
 static GENERIC_COLUMNS: &[Column] = &[
-    Column::text("Name", 300.0, name),
-    Column::text("Namespace", 120.0, namespace),
-    Column::text("Status", 160.0, simple_status),
-    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+    Column::text("Name", 156.0, name),
+    Column::text("Namespace", 92.0, namespace),
+    Column::text("Status", 96.0, simple_status),
+    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
 ];
 
 /// A Job's status is its completion counts, not a `status.phase` it never has.
 static JOB_COLUMNS: &[Column] = &[
-    Column::text("Name", 260.0, name),
-    Column::text("Namespace", 120.0, namespace),
+    Column::text("Name", 156.0, name),
+    Column::text("Namespace", 92.0, namespace),
     Column::text("Status", 100.0, job_status),
-    Column::text("Completions", 100.0, |v| {
+    Column::text("Completions", 80.0, |v| {
         let done = jint(v, "status.succeeded").unwrap_or(0);
         match jint(v, "spec.completions") {
             Some(total) => format!("{done}/{total}"),
             None => done.to_string(),
         }
     }),
-    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
 ];
 
 /// A CronJob has no run of its own; what matters is when it runs and whether it
 /// is paused.
 static CRONJOB_COLUMNS: &[Column] = &[
-    Column::text("Name", 240.0, name),
-    Column::text("Namespace", 120.0, namespace),
-    Column::text("Schedule", 120.0, |v| {
+    Column::text("Name", 150.0, name),
+    Column::text("Namespace", 92.0, namespace),
+    Column::text("Schedule", 100.0, |v| {
         jstr(v, "spec.schedule").unwrap_or("—").to_string()
     }),
-    Column::text("Status", 90.0, cronjob_status),
-    Column::text("Last schedule", 120.0, |v| {
+    Column::text("Status", 88.0, cronjob_status),
+    Column::text("Last schedule", 104.0, |v| {
         jstr(v, "status.lastScheduleTime")
             .and_then(parse_rfc3339)
             .map(|at| format!("{} ago", format_age(now_secs() - at)))
             .unwrap_or_else(|| "—".to_string())
     }),
-    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
 ];
 
 /// The kinds Cairn ships first-class support for. Anything else is rendered
