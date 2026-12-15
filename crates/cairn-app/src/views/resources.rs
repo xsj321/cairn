@@ -151,10 +151,15 @@ impl ResourceListView {
         // First drag in a kind: freeze every rendered column as its own share
         // of the available width. From here on changing one share moves only
         // that column; a later window resize scales every share together.
-        if self.fractions.is_empty() {
+        let needs_freeze = self
+            .last_rendered
+            .iter()
+            .any(|(name, _)| !self.fractions.contains_key(name));
+        if needs_freeze {
             for (name, rendered) in &self.last_rendered {
                 self.fractions
-                    .insert(name.clone(), (rendered / available).clamp(0.02, 0.9));
+                    .entry(name.clone())
+                    .or_insert_with(|| (rendered / available).clamp(0.02, 0.9));
             }
         }
         let fraction = (width.max(48.0) / available).clamp(0.02, 0.9);
@@ -511,26 +516,22 @@ fn resolved_shares(
         .iter()
         .map(|&index| custom.get(columns[index].title.as_ref()).copied())
         .collect();
-    let known_sum: f32 = known.iter().flatten().sum();
-    let missing: Vec<usize> = known
-        .iter()
-        .enumerate()
-        .filter_map(|(position, share)| share.is_none().then_some(position))
-        .collect();
-    if missing.is_empty() {
+    if known.iter().all(Option::is_some) {
         return known.into_iter().flatten().collect();
     }
-    let remaining = (1.0 - known_sum).max(0.0);
-    let missing_total: f32 = missing.iter().map(|&position| defaults[position]).sum();
+    // A column without a stored share keeps its built-in share. It must not
+    // receive `1 - sum(others)`: that residual makes every untouched column
+    // move whenever one dragged column changes.
+    let default_total: f32 = defaults.iter().sum();
     known
         .into_iter()
         .enumerate()
         .map(|(position, share)| {
             share.unwrap_or_else(|| {
-                if remaining <= 0.0 || missing_total <= 0.0 {
-                    defaults[position] / defaults.iter().sum::<f32>()
+                if default_total > 0.0 {
+                    defaults[position] / default_total
                 } else {
-                    remaining * defaults[position] / missing_total
+                    0.0
                 }
             })
         })
@@ -880,5 +881,21 @@ mod tests {
         let cpu = columns.iter().position(|column| column.title == "CPU").unwrap();
         assert_eq!(before[name], after[name]);
         assert_eq!(after[cpu], 0.20);
+    }
+
+    #[test]
+    fn a_partial_custom_map_does_not_recompute_untouched_columns() {
+        let columns = pods();
+        let visible: Vec<usize> = (0..columns.len()).collect();
+        let mut custom = BTreeMap::new();
+        custom.insert("Name".into(), 0.35);
+        let before = resolved_shares(&columns, &visible, &custom);
+        custom.insert("Name".into(), 0.50);
+        let after = resolved_shares(&columns, &visible, &custom);
+        for (index, column) in columns.iter().enumerate() {
+            if column.title != "Name" {
+                assert_eq!(before[index], after[index], "{} moved", column.title);
+            }
+        }
     }
 }

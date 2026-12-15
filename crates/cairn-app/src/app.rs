@@ -2129,6 +2129,11 @@ impl Cairn {
         }
         div()
             .id("menu-overlay")
+            // The popover paints over the workbench; it must also own pointer
+            // and wheel hit-testing, otherwise scrolling a long context or
+            // namespace list also scrolls the resource table underneath.
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .absolute()
             // Relative to the pill that opened it: the wrapper around each pill
             // is the containing block, so the menu drops from the button the
