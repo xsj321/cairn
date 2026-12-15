@@ -139,6 +139,23 @@ impl gpui_kit::Render for ResizeGhost {
     }
 }
 
+type ResizeCallback = Arc<dyn Fn(usize, f32, bool, &mut Window, &mut App) + 'static>;
+
+fn finish_resize(
+    active: &Mutex<Option<HeaderResize>>,
+    on_resize: &ResizeCallback,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(state) = active.lock().unwrap().take() else {
+        return;
+    };
+    if *state.moved.lock().unwrap() {
+        let width = *state.last.lock().unwrap();
+        on_resize(state.index, width, true, window, cx);
+    }
+}
+
 fn header<OnSort>(
     cx: &App,
     columns: Arc<Vec<TableColumn>>,
@@ -150,6 +167,15 @@ where
     OnSort: Fn(usize, &mut Window, &mut App) + Clone + 'static,
 {
     let p = palette(cx);
+    // One active drag for the whole header. The handle only publishes its
+    // payload here; the header's single `on_drag_move` listener is the only
+    // place a width is computed, so a drag can never move another column.
+    let active: Arc<Mutex<Option<HeaderResize>>> = Arc::new(Mutex::new(None));
+    let move_active = active.clone();
+    let end_active = active.clone();
+    let on_resize_move = on_resize.clone();
+    let on_resize_end = on_resize.clone();
+
     div()
         .flex()
         .flex_row()
@@ -159,9 +185,37 @@ where
         .bg(p.panel)
         .border_b_1()
         .border_color(p.border)
+        .on_drag_move::<HeaderResize>(move |event, window, cx| {
+            // The drag payload is the column that actually started this drag.
+            // Do not read a closure captured by every handle: that was the
+            // path by which one drag resized several columns at once.
+            let state = event.drag(cx);
+            let pointer = f32::from(event.event.position.x);
+            let start = *state.origin.lock().unwrap().get_or_insert(pointer);
+            let width = (state.start_width + pointer - start).clamp(48.0, 560.0);
+            *state.last.lock().unwrap() = width;
+            *state.moved.lock().unwrap() = true;
+            if let Some(on_resize) = &on_resize_move {
+                // Persist each move: GPUI drags do not reliably deliver the
+                // release to a header ancestor, and a debounced write could be
+                // lost when the window closes immediately after a drag.
+                on_resize(state.index, width, true, window, cx);
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+            let Some(state) = end_active.lock().unwrap().take() else {
+                return;
+            };
+            if *state.moved.lock().unwrap() {
+                let width = *state.last.lock().unwrap();
+                if let Some(on_resize) = &on_resize_end {
+                    on_resize(state.index, width, true, window, cx);
+                }
+            }
+        })
         .children(columns.iter().enumerate().map(|(index, column)| {
             let on_sort = on_sort.clone();
-            let active = sort.map(|(i, _)| i == index).unwrap_or(false);
+            let active_sort = sort.map(|(i, _)| i == index).unwrap_or(false);
             let ascending = sort.map(|(_, a)| a).unwrap_or(true);
             let resize = on_resize.clone().map(|on_resize| {
                 let state = HeaderResize {
@@ -187,13 +241,13 @@ where
                 .text_size(px(11.0))
                 .font_family(FONT_UI)
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(if active { p.text } else { p.text_muted })
+                .text_color(if active_sort { p.text } else { p.text_muted })
                 .hover(|style| style.bg(p.hover))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     on_sort(index, window, cx);
                 })
                 .child(column.title.clone())
-                .when(active, |el| {
+                .when(active_sort, |el| {
                     el.child(
                         div()
                             .text_size(px(9.0))
@@ -201,11 +255,12 @@ where
                     )
                 })
                 .when_some(resize, |el, (state, on_resize)| {
-                    let drag_state = state.clone();
-                    let move_state = state.clone();
-                    let end_state = state;
-                    let on_resize_move = on_resize.clone();
-                    let on_resize_end = on_resize;
+                    let press_state = state.clone();
+                    let press_active = active.clone();
+                    let up_active = active.clone();
+                    let up_resize = on_resize.clone();
+                    let out_active = active.clone();
+                    let out_resize = on_resize;
                     el.child(
                         div()
                             .id(SharedString::from(format!("th-resize-{index}")))
@@ -221,22 +276,21 @@ where
                             .cursor(CursorStyle::ResizeLeftRight)
                             .hover(|style| style.bg(p.accent))
                             .occlude()
-                            .on_drag(drag_state, |_, _, _, cx| cx.new(|_| ResizeGhost))
-                            .on_drag_move::<HeaderResize>(move |event, window, cx| {
-                                let pointer = f32::from(event.event.position.x);
-                                let mut origin = move_state.origin.lock().unwrap();
-                                let start = *origin.get_or_insert(pointer);
-                                let width = (move_state.start_width + pointer - start)
-                                    .clamp(48.0, 560.0);
-                                *move_state.last.lock().unwrap() = width;
-                                *move_state.moved.lock().unwrap() = true;
-                                on_resize_move(move_state.index, width, false, window, cx);
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                // Pressing the divider must not sort the header
+                                // whose edge it sits on.
+                                cx.stop_propagation();
+                                *press_active.lock().unwrap() = Some(press_state.clone());
                             })
+                            .on_drag(state, |_, _, _, cx| cx.new(|_| ResizeGhost))
+                            // Release can happen on the handle or anywhere else
+                            // in the window; either path commits exactly once
+                            // through the shared active payload.
                             .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                                if *end_state.moved.lock().unwrap() {
-                                    let width = *end_state.last.lock().unwrap();
-                                    on_resize_end(end_state.index, width, true, window, cx);
-                                }
+                                finish_resize(&up_active, &up_resize, window, cx);
+                            })
+                            .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+                                finish_resize(&out_active, &out_resize, window, cx);
                             }),
                     )
                 })
