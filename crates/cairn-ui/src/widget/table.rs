@@ -129,7 +129,7 @@ impl Row {
     }
 }
 
-pub type RowOpen = Arc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
+pub type RowOpen = Arc<dyn Fn(usize, Modifiers, &mut Window, &mut App) + 'static>;
 pub type RowContext = Arc<dyn Fn(usize, Point<gpui_kit::Pixels>, &mut Window, &mut App) + 'static>;
 
 #[allow(clippy::too_many_arguments)]
@@ -440,9 +440,9 @@ where
                             if let Some(open) = on_open {
                                 cell_el = cell_el
                                     .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                                         cx.stop_propagation();
-                                        open(index, window, cx);
+                                        open(index, event.modifiers, window, cx);
                                     });
                             }
                         }

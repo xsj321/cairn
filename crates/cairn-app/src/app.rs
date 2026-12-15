@@ -193,11 +193,14 @@ fn content_area_width(viewport: f32, sidebar_open: bool, ai_open: bool) -> f32 {
     (viewport - rail_width() - sidebar - ai).max(320.0)
 }
 
-/// The drawer overlays the content area instead of taking layout width, and
-/// must cover at least half of that area. The upper bound is the whole area.
+/// The drawer overlays the content area instead of taking layout width. Keep
+/// it compact by default and cap it below half of the area so the resource
+/// list stays readable beside it.
 fn drawer_width_limits(viewport: f32, sidebar_open: bool, ai_open: bool) -> (f32, f32) {
     let parent = content_area_width(viewport, sidebar_open, ai_open);
-    (parent * 0.5, parent)
+    let max = (parent * 0.45).clamp(360.0, 640.0).min(parent);
+    let min = crate::prefs::MIN_DETAIL_WIDTH.min(max);
+    (min, max)
 }
 
 /// The drag machinery needs a view to render, but resizing has no ghost: the
@@ -1813,6 +1816,7 @@ impl Render for Cairn {
                             .right(px(0.0))
                             .child(self.topbar(info.as_ref(), &ns_label, status, cx)),
                     )
+                    .when_some(self.tab_context_menu(cx), |el, menu| el.child(menu))
                     .when(self.palette_open, |el| el.child(self.palette(window, cx))),
             )
     }
@@ -2714,6 +2718,116 @@ impl Cairn {
             )
     }
 
+    /// Tab context menu, rendered from the page root so it paints above the
+    /// workbench content instead of being occluded by the active tab.
+    fn tab_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (position, id) = self.tab_context.clone()?;
+        let p = palette(cx);
+        let weak_close = cx.entity().downgrade();
+        let weak_others = cx.entity().downgrade();
+        let weak_all = cx.entity().downgrade();
+        let close_id = id.clone();
+        let others_ids: Vec<String> = self
+            .workspace
+            .tabs
+            .iter()
+            .filter(|tab| !tab.pinned && tab.id != id.as_ref())
+            .map(|tab| tab.id.clone())
+            .collect();
+        let all_ids: Vec<String> = self
+            .workspace
+            .tabs
+            .iter()
+            .filter(|tab| !tab.pinned)
+            .map(|tab| tab.id.clone())
+            .collect();
+        let menu = div()
+            .id("tab-context-menu")
+            .occlude()
+            .w(px(190.0))
+            .p(px(4.0))
+            .rounded(px(8.0))
+            .bg(p.elevated)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.tab_context = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("tab-context-close")
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(11.5))
+                    .text_color(p.text)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_close.update(cx, |this, cx| {
+                            this.tab_context = None;
+                            this.close(&close_id, cx);
+                        });
+                    })
+                    .child("Close tab"),
+            )
+            .child(
+                div()
+                    .id("tab-context-others")
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(11.5))
+                    .text_color(p.text)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_others.update(cx, |this, cx| {
+                            this.tab_context = None;
+                            for id in &others_ids {
+                                this.close(id, cx);
+                            }
+                        });
+                    })
+                    .child("Close others"),
+            )
+            .child(
+                div()
+                    .id("tab-context-all")
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(11.5))
+                    .text_color(p.text)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_all.update(cx, |this, cx| {
+                            this.tab_context = None;
+                            for id in &all_ids {
+                                this.close(id, cx);
+                            }
+                        });
+                    })
+                    .child("Close all"),
+            );
+        Some(
+            gpui_kit::anchored()
+                .position(position)
+                .snap_to_window()
+                .child(menu)
+                .into_any_element(),
+        )
+    }
+
     fn tabstrip(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs: Vec<TabItem> = self
             .workspace
@@ -2814,112 +2928,6 @@ impl Cairn {
                             });
                         })
                 }))
-        });
-        let tab_context = self.tab_context.clone().and_then(|(position, id)| {
-            let p = tab_palette;
-            let weak_close = cx.entity().downgrade();
-            let weak_others = cx.entity().downgrade();
-            let weak_all = cx.entity().downgrade();
-            let close_id = id.clone();
-            let others_ids: Vec<String> = self
-                .workspace
-                .tabs
-                .iter()
-                .filter(|tab| !tab.pinned && tab.id != id.as_ref())
-                .map(|tab| tab.id.clone())
-                .collect();
-            let all_ids: Vec<String> = self
-                .workspace
-                .tabs
-                .iter()
-                .filter(|tab| !tab.pinned)
-                .map(|tab| tab.id.clone())
-                .collect();
-            let menu = div()
-                .id("tab-context-menu")
-                .occlude()
-                .w(px(190.0))
-                .p(px(4.0))
-                .rounded(px(8.0))
-                .bg(p.elevated)
-                .border_1()
-                .border_color(p.border)
-                .shadow_lg()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.tab_context = None;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .id("tab-context-close")
-                        .flex()
-                        .items_center()
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(5.0))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.hover))
-                        .text_size(px(11.5))
-                        .text_color(p.text)
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let _ = weak_close.update(cx, |this, cx| {
-                                this.tab_context = None;
-                                this.close(&close_id, cx);
-                            });
-                        })
-                        .child("Close tab"),
-                )
-                .child(
-                    div()
-                        .id("tab-context-others")
-                        .flex()
-                        .items_center()
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(5.0))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.hover))
-                        .text_size(px(11.5))
-                        .text_color(p.text)
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let _ = weak_others.update(cx, |this, cx| {
-                                this.tab_context = None;
-                                for id in &others_ids {
-                                    this.close(id, cx);
-                                }
-                            });
-                        })
-                        .child("Close others"),
-                )
-                .child(
-                    div()
-                        .id("tab-context-all")
-                        .flex()
-                        .items_center()
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(5.0))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.hover))
-                        .text_size(px(11.5))
-                        .text_color(p.text)
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let _ = weak_all.update(cx, |this, cx| {
-                                this.tab_context = None;
-                                for id in &all_ids {
-                                    this.close(id, cx);
-                                }
-                            });
-                        })
-                        .child("Close all"),
-                );
-            Some(
-                gpui_kit::anchored()
-                    .position(position)
-                    .snap_to_window()
-                    .child(menu)
-                    .into_any_element(),
-            )
         });
         let tab_scroll = self.tab_scroll.clone();
         let tabs_weak = cx.entity().downgrade();
@@ -3030,7 +3038,6 @@ impl Cairn {
                     )),
             )
             .when_some(overflow, |el, menu| el.child(menu))
-            .when_some(tab_context, |el, menu| el.child(menu))
     }
 
     /// The Copilot-style right dock. It participates in the flex row, so the

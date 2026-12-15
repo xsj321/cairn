@@ -11,8 +11,8 @@ use cairn_ui::theme::{FONT_MONO, Palette, ROW_HEIGHT, palette};
 use cairn_ui::widget::table::{Cell, Row, TableColumn, data_table};
 use cairn_ui::widget::{TextBox, badge, empty, icon_button};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Entity, MouseButton, Pixels, Point, Render, SharedString,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
+    AnyElement, App, ClipboardItem, Entity, Modifiers, MouseButton, Pixels, Point, Render,
+    SharedString, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 use gpui_kit::assets::IconName;
 
@@ -212,12 +212,47 @@ impl ResourceListView {
         cx.notify();
     }
 
+    /// Toggle a row's checkbox. Unlike a plain row click, a checkbox click
+    /// always adds or removes that row from the selection without needing a
+    /// modifier key; Shift extends a range from the last toggled row.
+    fn toggle_check(
+        &mut self,
+        index: usize,
+        modifiers: Modifiers,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let Some(uid) = self.items.get(index).map(|item| item.uid.clone()) else {
+            return;
+        };
+        if modifiers.shift {
+            if let Some(anchor) = self.selection_anchor {
+                let (low, high) = if anchor <= index {
+                    (anchor, index)
+                } else {
+                    (index, anchor)
+                };
+                for item in self.items.iter().take(high + 1).skip(low) {
+                    self.multi_selected.insert(item.uid.clone());
+                }
+            } else {
+                self.multi_selected.insert(uid);
+                self.selection_anchor = Some(index);
+            }
+        } else if !self.multi_selected.remove(&uid) {
+            self.multi_selected.insert(uid);
+            self.selection_anchor = Some(index);
+        } else {
+            self.selection_anchor = Some(index);
+        }
+        self.context_menu = None;
+        self.cache_version = u64::MAX;
+        cx.notify();
+    }
+
     fn open_row(&mut self, index: usize, cx: &mut gpui_kit::Context<Self>) {
         let Some(uid) = self.items.get(index).map(|item| item.uid.clone()) else {
             return;
         };
-        self.multi_selected = BTreeSet::from([uid.clone()]);
-        self.selection_anchor = Some(index);
         self.context_menu = None;
         let workbench = self.workbench.clone();
         let _ = workbench.update(cx, |wb, cx| wb.select(Some(uid), cx));
@@ -634,7 +669,7 @@ impl ResourceListView {
             .map(|item| {
                 let checked = selected.contains(&item.uid);
                 let mut cells: Vec<Cell> = vec![Cell::colored(
-                    if checked { "☑" } else { "☐" },
+                    if checked { "✓" } else { "☐" },
                     if checked { p.accent } else { p.text_faint },
                 )];
                 cells.extend(visible
@@ -1147,7 +1182,7 @@ impl Render for ResourceListView {
             .collect();
         let count = self.items.len();
         let selected_count = self.multi_selected.len();
-        let batch_bar = (selected_count > 1).then(|| self.batch_bar(cx));
+        let batch_bar = (selected_count > 0).then(|| self.batch_bar(cx));
         let context_menu = self.context_menu(cx);
 
         div()
@@ -1225,12 +1260,12 @@ impl Render for ResourceListView {
                     None,
                     sort,
                     self.scroll.clone(),
-                    move |index: usize, _button, click_count, modifiers, _window, cx| {
+                    move |index: usize, _button, _click_count, modifiers, _window, cx| {
                         let _ = list_toggle.update(cx, |this, cx| {
-                            if click_count >= 2 {
-                                this.open_row(index, cx);
-                            } else {
+                            if modifiers.control || modifiers.platform || modifiers.shift {
                                 this.toggle_row(index, modifiers, cx);
+                            } else {
+                                this.open_row(index, cx);
                             }
                         });
                     },
@@ -1257,9 +1292,9 @@ impl Render for ResourceListView {
                         },
                     )),
                     Some(std::sync::Arc::new(
-                        move |index: usize, _window, cx| {
+                        move |index: usize, modifiers, _window, cx| {
                             let _ = list_open_cell.update(cx, |this, cx| {
-                                this.open_row(index, cx);
+                                this.toggle_check(index, modifiers, cx);
                             });
                         },
                     )),

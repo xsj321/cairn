@@ -435,6 +435,64 @@ fn ingress_class(v: &Value) -> String {
         .to_string()
 }
 
+fn ingress_hosts(v: &Value) -> String {
+    let hosts: Vec<String> = jarr(v, "spec.rules")
+        .iter()
+        .filter_map(|rule| jstr(rule, "host").map(str::to_string))
+        .collect();
+    if hosts.is_empty() {
+        "—".into()
+    } else {
+        hosts.join(", ")
+    }
+}
+
+fn ingress_address(v: &Value) -> String {
+    let addresses: Vec<String> = jarr(v, "status.loadBalancer.ingress")
+        .iter()
+        .filter_map(|entry| {
+            jstr(entry, "ip")
+                .or_else(|| jstr(entry, "hostname"))
+                .map(str::to_string)
+        })
+        .collect();
+    if addresses.is_empty() {
+        "—".into()
+    } else {
+        addresses.join(", ")
+    }
+}
+
+fn endpoint_addresses(v: &Value) -> String {
+    jarr(v, "endpoints")
+        .iter()
+        .map(|endpoint| jarr(endpoint, "addresses").len())
+        .sum::<usize>()
+        .to_string()
+}
+
+fn endpoint_ports(v: &Value) -> String {
+    let mut ports: Vec<String> = jarr(v, "ports")
+        .iter()
+        .filter_map(|port| {
+            let number = jint(port, "port").map(|p| p.to_string());
+            let name = jstr(port, "name").filter(|n| !n.is_empty()).map(str::to_string);
+            match (name, number) {
+                (Some(name), Some(number)) => Some(format!("{name}:{number}")),
+                (None, Some(number)) => Some(number),
+                _ => None,
+            }
+        })
+        .collect();
+    ports.sort();
+    ports.dedup();
+    if ports.is_empty() {
+        "—".into()
+    } else {
+        ports.join(", ")
+    }
+}
+
 fn pod_node(v: &Value) -> String {
     jstr(v, "spec.nodeName").unwrap_or("—").to_string()
 }
@@ -588,7 +646,30 @@ static INGRESS_COLUMNS: &[Column] = &[
     Column::text("Name", 260.0, name),
     Column::text("Namespace", 120.0, namespace),
     Column::text("Class", 140.0, ingress_class),
-    Column::text("Status", 160.0, simple_status),
+    Column::text("Hosts", 220.0, ingress_hosts),
+    Column::text("Address", 180.0, ingress_address),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static DAEMONSET_COLUMNS: &[Column] = &[
+    Column::text("Name", 220.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Ready", 80.0, |v| {
+        let ready = jint(v, "status.numberReady").unwrap_or(0);
+        let desired = jint(v, "status.desiredNumberScheduled").unwrap_or(0);
+        format!("{ready}/{desired}")
+    }),
+    Column::numeric("Up-to-date", 84.0, |v| {
+        int_field(v, "status.updatedNumberScheduled")
+    }, |v| jint(v, "status.updatedNumberScheduled").unwrap_or(0)),
+    Column::numeric("Available", 84.0, |v| {
+        int_field(v, "status.numberAvailable")
+    }, |v| jint(v, "status.numberAvailable").unwrap_or(0)),
+    Column::text("Image", 200.0, |v| {
+        jstr(v, "spec.template.spec.containers.0.image")
+            .unwrap_or("—")
+            .to_string()
+    }),
     Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
@@ -692,7 +773,125 @@ static PVC_COLUMNS: &[Column] = &[
 static GENERIC_COLUMNS: &[Column] = &[
     Column::text("Name", 300.0, name),
     Column::text("Namespace", 120.0, namespace),
-    Column::text("Status", 160.0, simple_status),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static ENDPOINTSLICE_COLUMNS: &[Column] = &[
+    Column::text("Name", 260.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::numeric("Addresses", 96.0, endpoint_addresses, |v| {
+        jarr(v, "endpoints")
+            .iter()
+            .map(|e| jarr(e, "addresses").len() as i64)
+            .sum()
+    }),
+    Column::text("Ports", 160.0, endpoint_ports),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static STORAGECLASS_COLUMNS: &[Column] = &[
+    Column::text("Name", 240.0, name),
+    Column::text("Provisioner", 240.0, |v| {
+        jstr(v, "provisioner").unwrap_or("—").to_string()
+    }),
+    Column::text("Reclaim Policy", 130.0, |v| {
+        jstr(v, "reclaimPolicy").unwrap_or("Delete").to_string()
+    }),
+    Column::text("Volume Binding Mode", 160.0, |v| {
+        jstr(v, "volumeBindingMode").unwrap_or("Immediate").to_string()
+    }),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static SERVICE_ACCOUNT_COLUMNS: &[Column] = &[
+    Column::text("Name", 280.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::numeric("Secrets", 72.0, |v| {
+        jarr(v, "secrets").len().to_string()
+    }, |v| jarr(v, "secrets").len() as i64),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static ROLE_COLUMNS: &[Column] = &[
+    Column::text("Name", 260.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::numeric("Rules", 72.0, |v| {
+        jarr(v, "rules").len().to_string()
+    }, |v| jarr(v, "rules").len() as i64),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static ROLE_BINDING_COLUMNS: &[Column] = &[
+    Column::text("Name", 260.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Role", 220.0, |v| {
+        let kind = jstr(v, "roleRef.kind").unwrap_or("");
+        let name = jstr(v, "roleRef.name").unwrap_or("");
+        if kind.is_empty() {
+            name.to_string()
+        } else {
+            format!("{kind}/{name}")
+        }
+    }),
+    Column::numeric("Subjects", 72.0, |v| {
+        jarr(v, "subjects").len().to_string()
+    }, |v| jarr(v, "subjects").len() as i64),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static HPA_COLUMNS: &[Column] = &[
+    Column::text("Name", 220.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Reference", 200.0, |v| {
+        let kind = jstr(v, "spec.scaleTargetRef.kind").unwrap_or("");
+        let name = jstr(v, "spec.scaleTargetRef.name").unwrap_or("");
+        if kind.is_empty() {
+            "—".into()
+        } else {
+            format!("{kind}/{name}")
+        }
+    }),
+    Column::numeric("Current", 72.0, |v| {
+        int_field(v, "status.currentReplicas")
+    }, |v| jint(v, "status.currentReplicas").unwrap_or(0)),
+    Column::numeric("Min", 56.0, |v| jint(v, "spec.minReplicas").unwrap_or(1).to_string(),
+        |v| jint(v, "spec.minReplicas").unwrap_or(1)),
+    Column::numeric("Max", 56.0, |v| int_field(v, "spec.maxReplicas"),
+        |v| jint(v, "spec.maxReplicas").unwrap_or(0)),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static NAMESPACE_COLUMNS: &[Column] = &[
+    Column::text("Name", 280.0, name),
+    Column::text("Status", 100.0, simple_status),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static PV_COLUMNS: &[Column] = &[
+    Column::text("Name", 240.0, name),
+    Column::text("Status", 100.0, simple_status),
+    Column::text("Capacity", 90.0, |v| {
+        jstr(v, "spec.capacity.storage").unwrap_or("—").to_string()
+    }),
+    Column::text("Reclaim Policy", 120.0, |v| {
+        jstr(v, "spec.persistentVolumeReclaimPolicy")
+            .unwrap_or("—")
+            .to_string()
+    }),
+    Column::text("Claim", 180.0, |v| {
+        let name = jstr(v, "spec.claimRef.name").unwrap_or("");
+        let ns = jstr(v, "spec.claimRef.namespace").unwrap_or("");
+        if name.is_empty() {
+            "—".into()
+        } else if ns.is_empty() {
+            name.to_string()
+        } else {
+            format!("{ns}/{name}")
+        }
+    }),
+    Column::text("Class", 140.0, |v| {
+        jstr(v, "spec.storageClassName").unwrap_or("—").to_string()
+    }),
     Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
@@ -761,7 +960,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "apps/v1",
         namespaced: true,
         category: Category::Workloads,
-        columns: DEPLOYMENT_COLUMNS,
+        columns: DAEMONSET_COLUMNS,
         summary: "One pod per node, for node-level agents",
     },
     KindInfo {
@@ -809,7 +1008,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "discovery.k8s.io/v1",
         namespaced: true,
         category: Category::Network,
-        columns: GENERIC_COLUMNS,
+        columns: ENDPOINTSLICE_COLUMNS,
         summary: "The addresses behind a service",
     },
     KindInfo {
@@ -841,7 +1040,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "v1",
         namespaced: false,
         category: Category::Storage,
-        columns: PVC_COLUMNS,
+        columns: PV_COLUMNS,
         summary: "Cluster storage, bound to a claim",
     },
     KindInfo {
@@ -849,7 +1048,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "storage.k8s.io/v1",
         namespaced: false,
         category: Category::Storage,
-        columns: GENERIC_COLUMNS,
+        columns: STORAGECLASS_COLUMNS,
         summary: "How volumes are provisioned",
     },
     KindInfo {
@@ -857,7 +1056,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "v1",
         namespaced: true,
         category: Category::Access,
-        columns: GENERIC_COLUMNS,
+        columns: SERVICE_ACCOUNT_COLUMNS,
         summary: "An identity for processes in pods",
     },
     KindInfo {
@@ -865,7 +1064,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "rbac.authorization.k8s.io/v1",
         namespaced: true,
         category: Category::Access,
-        columns: GENERIC_COLUMNS,
+        columns: ROLE_COLUMNS,
         summary: "Permissions within a namespace",
     },
     KindInfo {
@@ -873,7 +1072,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "rbac.authorization.k8s.io/v1",
         namespaced: false,
         category: Category::Access,
-        columns: GENERIC_COLUMNS,
+        columns: ROLE_COLUMNS,
         summary: "Permissions across the cluster",
     },
     KindInfo {
@@ -881,7 +1080,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "rbac.authorization.k8s.io/v1",
         namespaced: true,
         category: Category::Access,
-        columns: GENERIC_COLUMNS,
+        columns: ROLE_BINDING_COLUMNS,
         summary: "Binds a role to subjects",
     },
     KindInfo {
@@ -897,7 +1096,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "v1",
         namespaced: false,
         category: Category::Cluster,
-        columns: GENERIC_COLUMNS,
+        columns: NAMESPACE_COLUMNS,
         summary: "A partition of the cluster",
     },
     KindInfo {
@@ -913,7 +1112,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "autoscaling/v2",
         namespaced: true,
         category: Category::Cluster,
-        columns: GENERIC_COLUMNS,
+        columns: HPA_COLUMNS,
         summary: "Scale workloads on load",
     },
 ];
