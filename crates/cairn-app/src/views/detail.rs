@@ -193,8 +193,17 @@ impl ChartRange {
     }
 }
 
-type ExpandHandler = std::rc::Rc<dyn Fn(MetricKind, &mut Window, &mut App)>;
-type RangeHandler = std::rc::Rc<dyn Fn(MetricKind, ChartRange, &mut App)>;
+/// One expandable chart. `Metric` is the Pod/Node totals chart; `Container`
+/// gives each container row its own CPU and memory chart so two containers in
+/// the same Pod do not share expansion or range state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ChartSlot {
+    Metric(MetricKind),
+    Container { container: String, kind: MetricKind },
+}
+
+type ExpandHandler = std::rc::Rc<dyn Fn(ChartSlot, &mut Window, &mut App)>;
+type RangeHandler = std::rc::Rc<dyn Fn(ChartSlot, ChartRange, &mut App)>;
 
 struct ChartOverlay<'a> {
     label: &'a str,
@@ -204,6 +213,7 @@ struct ChartOverlay<'a> {
 
 struct MetricChartData<'a> {
     kind: MetricKind,
+    slot: ChartSlot,
     id: String,
     points: &'a [(u64, f32)],
     ceiling: i64,
@@ -225,15 +235,15 @@ pub struct DetailView {
     /// A destructive or rollout action is on screen until the store shows the
     /// resulting object state (or the action fails).
     pending_action: Option<PendingAction>,
-    /// Which metric history charts are expanded. More than one may be open.
-    expanded_metrics: [bool; 4],
-    /// Each metric keeps its own selected range: changing CPU to 12h must not
-    /// move Memory, Net In or Net Out.
-    chart_ranges: [ChartRange; 4],
-    /// Prometheus history fetched for `(metric slot, range)`. Absence falls
+    /// Expanded charts, keyed by chart slot. Totals and every container CPU/
+    /// memory card expand independently.
+    expanded_charts: HashSet<ChartSlot>,
+    /// Each chart keeps its own selected range.
+    chart_ranges: HashMap<ChartSlot, ChartRange>,
+    /// Prometheus history fetched for `(chart slot, range)`. Absence falls
     /// back to the live in-memory samples.
-    prom_chart_points: HashMap<(usize, ChartRange), Vec<(u64, f32)>>,
-    prom_chart_loading: HashSet<(usize, ChartRange)>,
+    prom_chart_points: HashMap<(ChartSlot, ChartRange), Vec<(u64, f32)>>,
+    prom_chart_loading: HashSet<(ChartSlot, ChartRange)>,
     chart_ticker_running: bool,
     editing: bool,
     edit_state: Option<Entity<EditorState>>,
@@ -292,14 +302,16 @@ impl DetailView {
             tab: 0,
             confirm_delete: false,
             pending_action: None,
-            // Debug hook: open the CPU chart for screenshots without a click.
-            expanded_metrics: [
-                std::env::var("CAIRN_METRICS").is_ok_and(|value| value == "cpu"),
-                false,
-                false,
-                false,
-            ],
-            chart_ranges: [ChartRange::H1; 4],
+            // Debug hook: open a CPU chart for screenshots without a click.
+            expanded_charts: match std::env::var("CAIRN_METRICS").ok().as_deref() {
+                Some("cpu") => HashSet::from([ChartSlot::Metric(MetricKind::Cpu)]),
+                Some(value) if value.starts_with("container:") => HashSet::from([ChartSlot::Container {
+                    container: value.trim_start_matches("container:").to_string(),
+                    kind: MetricKind::Cpu,
+                }]),
+                _ => HashSet::new(),
+            },
+            chart_ranges: HashMap::new(),
             prom_chart_points: HashMap::new(),
             prom_chart_loading: HashSet::new(),
             chart_ticker_running: false,
@@ -785,38 +797,62 @@ impl Render for DetailView {
 }
 
 impl DetailView {
-    fn toggle_metric_chart(&mut self, kind: MetricKind, cx: &mut gpui_kit::Context<Self>) {
-        let slot = &mut self.expanded_metrics[kind.index()];
-        *slot = !*slot;
-        let opened = *slot;
-        if self.expanded_metrics.iter().any(|open| *open) {
+    fn toggle_metric_chart(&mut self, slot: ChartSlot, cx: &mut gpui_kit::Context<Self>) {
+        let opened = if self.expanded_charts.contains(&slot) {
+            self.expanded_charts.remove(&slot);
+            false
+        } else {
+            self.expanded_charts.insert(slot.clone());
+            true
+        };
+        if !self.expanded_charts.is_empty() {
             self.ensure_chart_ticker(cx);
         }
         if opened {
-            let range = self.chart_ranges[kind.index()];
-            self.request_chart_history(kind, range, cx);
+            let kind = match &slot {
+                ChartSlot::Metric(kind) | ChartSlot::Container { kind, .. } => *kind,
+            };
+            let range = self.chart_range(&slot);
+            self.request_chart_history(slot, kind, range, cx);
         }
         cx.notify();
     }
 
-    fn set_chart_range(&mut self, kind: MetricKind, range: ChartRange, cx: &mut gpui_kit::Context<Self>) {
-        if self.chart_ranges[kind.index()] != range {
-            self.chart_ranges[kind.index()] = range;
-            self.request_chart_history(kind, range, cx);
+    fn set_chart_range(
+        &mut self,
+        slot: ChartSlot,
+        range: ChartRange,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let current = self.chart_ranges.get(&slot).copied().unwrap_or(ChartRange::H1);
+        if current != range {
+            self.chart_ranges.insert(slot.clone(), range);
+            let kind = match &slot {
+                ChartSlot::Metric(kind) | ChartSlot::Container { kind, .. } => *kind,
+            };
+            self.request_chart_history(slot, kind, range, cx);
             cx.notify();
         }
     }
 
+    fn chart_range(&self, slot: &ChartSlot) -> ChartRange {
+        self.chart_ranges
+            .get(slot)
+            .copied()
+            .unwrap_or(ChartRange::H1)
+    }
+
     /// Query Prometheus for this one chart's new interval. The result is cached
-    /// by metric and range; without a Prometheus client the drawer keeps using
+    /// by chart and range; without a Prometheus client the drawer keeps using
     /// its live in-memory samples unchanged.
     fn request_chart_history(
         &mut self,
+        slot: ChartSlot,
         kind: MetricKind,
         range: ChartRange,
         cx: &mut gpui_kit::Context<Self>,
     ) {
-        let key = (kind.index(), range);
+        let key = (slot.clone(), range);
         if self.prom_chart_points.contains_key(&key) || self.prom_chart_loading.contains(&key) {
             return;
         }
@@ -836,18 +872,28 @@ impl DetailView {
         let end = now_secs().max(0) as u64;
         let start = end.saturating_sub(range.seconds());
         let step = range.step_seconds();
-        self.prom_chart_loading.insert(key);
+        self.prom_chart_loading.insert(key.clone());
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
+            let slot_for_query = slot.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { prometheus.pod_history(&namespace, &pod, start, end, step) })
+                .spawn(async move {
+                    match &slot_for_query {
+                        ChartSlot::Metric(_) => {
+                            prometheus.pod_history(&namespace, &pod, start, end, step)
+                        }
+                        ChartSlot::Container { container, .. } => prometheus.container_history(
+                            &namespace, &pod, container, start, end, step,
+                        ),
+                    }
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.prom_chart_loading.remove(&key);
                 if let Ok(history) = result {
-                    this.prom_chart_points
-                        .insert(key, pod_history_points(kind, &history));
+                    let points = pod_history_points(kind, &history);
+                    this.prom_chart_points.insert(key.clone(), points);
                 }
                 cx.notify();
             });
@@ -855,12 +901,96 @@ impl DetailView {
         .detach();
     }
 
-    fn chart_points(&self, kind: MetricKind, live: &[MetricHistoryPoint]) -> Vec<(u64, f32)> {
-        let key = (kind.index(), self.chart_ranges[kind.index()]);
-        if let Some(points) = self.prom_chart_points.get(&key) {
-            return points.clone();
-        }
-        metric_points(live, kind)
+    /// Points for a total (Pod/Node) chart, preferring Prometheus history for
+    /// its own slot whenever it has been fetched.
+    fn chart_points(
+        &self,
+        slot: &ChartSlot,
+        live: Vec<(u64, f32)>,
+    ) -> Vec<(u64, f32)> {
+        let key = (slot.clone(), self.chart_range(slot));
+        self.prom_chart_points
+            .get(&key)
+            .cloned()
+            .unwrap_or(live)
+    }
+
+    fn container_chart_card(
+        &self,
+        p: &cairn_ui::theme::Palette,
+        container: &ContainerInfo,
+        on_expand: &ExpandHandler,
+        on_range: &RangeHandler,
+    ) -> AnyElement {
+        let key = format!("{}/{}", self.uid, container.name);
+        let cpu_series = self.series(&key, 0);
+        let mem_series = self.series(&key, 1);
+        let cpu_slot = ChartSlot::Container {
+            container: container.name.clone(),
+            kind: MetricKind::Cpu,
+        };
+        let mem_slot = ChartSlot::Container {
+            container: container.name.clone(),
+            kind: MetricKind::Mem,
+        };
+        let cpu_points = self.chart_points(&cpu_slot, live_series_points(&cpu_series));
+        let mem_points = self.chart_points(&mem_slot, live_series_points(&mem_series));
+        let cpu_overlays: Vec<ChartOverlay> = [
+            ("requests", p.orange, container.requests_cpu),
+            ("limits", p.danger, container.limits_cpu),
+        ]
+        .into_iter()
+        .filter(|(_, _, value)| *value > 0)
+        .map(|(label, color, value)| ChartOverlay {
+            label,
+            color,
+            value,
+        })
+        .collect();
+        let mem_overlays: Vec<ChartOverlay> = [
+            ("requests", p.orange, container.requests_mem),
+            ("limits", p.danger, container.limits_mem),
+        ]
+        .into_iter()
+        .filter(|(_, _, value)| *value > 0)
+        .map(|(label, color, value)| ChartOverlay {
+            label,
+            color,
+            value,
+        })
+        .collect();
+        let cpu_chart = MetricChartData {
+            kind: MetricKind::Cpu,
+            slot: cpu_slot.clone(),
+            id: format!("container-cpu-{}-{}", self.uid, container.name),
+            points: &cpu_points,
+            ceiling: container.limits_cpu.max(container.requests_cpu),
+            overlays: &cpu_overlays,
+            expanded: self.expanded_charts.contains(&cpu_slot),
+            range: self.chart_range(&cpu_slot),
+            on_expand: on_expand.clone(),
+            on_range: on_range.clone(),
+        };
+        let mem_chart = MetricChartData {
+            kind: MetricKind::Mem,
+            slot: mem_slot.clone(),
+            id: format!("container-mem-{}-{}", self.uid, container.name),
+            points: &mem_points,
+            ceiling: container.limits_mem.max(container.requests_mem),
+            overlays: &mem_overlays,
+            expanded: self.expanded_charts.contains(&mem_slot),
+            range: self.chart_range(&mem_slot),
+            on_expand: on_expand.clone(),
+            on_range: on_range.clone(),
+        };
+        container_card(
+            p,
+            container,
+            &cpu_series,
+            &mem_series,
+            &cpu_chart,
+            &mem_chart,
+        )
     }
 
     fn ensure_chart_ticker(&mut self, cx: &mut gpui_kit::Context<Self>) {
@@ -876,8 +1006,7 @@ impl DetailView {
                     .await;
                 let alive = weak
                     .update(cx, |this, cx| {
-                        this.chart_ticker_running =
-                            this.expanded_metrics.iter().any(|open| *open);
+                        this.chart_ticker_running = !this.expanded_charts.is_empty();
                         if this.chart_ticker_running {
                             cx.notify();
                         }
@@ -1584,10 +1713,14 @@ impl DetailView {
             .and_then(|workbench| workbench.read(cx).cluster())
             .map(|cluster| cluster.metric_history(&self.uid))
             .unwrap_or_default();
-        let cpu_points = self.chart_points(MetricKind::Cpu, &history);
-        let mem_points = self.chart_points(MetricKind::Mem, &history);
-        let rx_points = self.chart_points(MetricKind::Rx, &history);
-        let tx_points = self.chart_points(MetricKind::Tx, &history);
+        let cpu_slot = ChartSlot::Metric(MetricKind::Cpu);
+        let mem_slot = ChartSlot::Metric(MetricKind::Mem);
+        let rx_slot = ChartSlot::Metric(MetricKind::Rx);
+        let tx_slot = ChartSlot::Metric(MetricKind::Tx);
+        let cpu_points = self.chart_points(&cpu_slot, metric_points(&history, MetricKind::Cpu));
+        let mem_points = self.chart_points(&mem_slot, metric_points(&history, MetricKind::Mem));
+        let rx_points = self.chart_points(&rx_slot, metric_points(&history, MetricKind::Rx));
+        let tx_points = self.chart_points(&tx_slot, metric_points(&history, MetricKind::Tx));
         let (on_expand, on_range) = chart_handlers(cx);
         let cpu_overlays: Vec<ChartOverlay> = [
             ("requests", p.orange, request_cpu),
@@ -1608,45 +1741,49 @@ impl DetailView {
         let no_overlays: Vec<ChartOverlay> = Vec::new();
         let cpu_chart = MetricChartData {
             kind: MetricKind::Cpu,
+            slot: cpu_slot.clone(),
             id: format!("pod-cpu-chart-{}", self.uid),
             points: &cpu_points,
             ceiling: limit_cpu.max(request_cpu),
             overlays: &cpu_overlays,
-            expanded: self.expanded_metrics[MetricKind::Cpu.index()],
-            range: self.chart_ranges[MetricKind::Cpu.index()],
+            expanded: self.expanded_charts.contains(&cpu_slot),
+            range: self.chart_range(&cpu_slot),
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
         let mem_chart = MetricChartData {
             kind: MetricKind::Mem,
+            slot: mem_slot.clone(),
             id: format!("pod-mem-chart-{}", self.uid),
             points: &mem_points,
             ceiling: limit_mem.max(request_mem),
             overlays: &mem_overlays,
-            expanded: self.expanded_metrics[MetricKind::Mem.index()],
-            range: self.chart_ranges[MetricKind::Mem.index()],
+            expanded: self.expanded_charts.contains(&mem_slot),
+            range: self.chart_range(&mem_slot),
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
         let rx_chart = MetricChartData {
             kind: MetricKind::Rx,
+            slot: rx_slot.clone(),
             id: format!("pod-rx-chart-{}", self.uid),
             points: &rx_points,
             ceiling: 0,
             overlays: &no_overlays,
-            expanded: self.expanded_metrics[MetricKind::Rx.index()],
-            range: self.chart_ranges[MetricKind::Rx.index()],
+            expanded: self.expanded_charts.contains(&rx_slot),
+            range: self.chart_range(&rx_slot),
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
         let tx_chart = MetricChartData {
             kind: MetricKind::Tx,
+            slot: tx_slot.clone(),
             id: format!("pod-tx-chart-{}", self.uid),
             points: &tx_points,
             ceiling: 0,
             overlays: &no_overlays,
-            expanded: self.expanded_metrics[MetricKind::Tx.index()],
-            range: self.chart_ranges[MetricKind::Tx.index()],
+            expanded: self.expanded_charts.contains(&tx_slot),
+            range: self.chart_range(&tx_slot),
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
@@ -1706,23 +1843,21 @@ impl DetailView {
             .into_any_element(),
         );
         for container in containers.iter().filter(|container| !container.init) {
-            let key = format!("{}/{}", self.uid, container.name);
-            sections.push(container_card(
+            sections.push(self.container_chart_card(
                 &p,
                 container,
-                &self.series(&key, 0),
-                &self.series(&key, 1),
+                &on_expand,
+                &on_range,
             ));
         }
         if containers.iter().any(|container| container.init) {
             sections.push(section_title("Init containers").into_any_element());
             for container in containers.iter().filter(|container| container.init) {
-                let key = format!("{}/{}", self.uid, container.name);
-                sections.push(container_card(
+                sections.push(self.container_chart_card(
                     &p,
                     container,
-                    &self.series(&key, 0),
-                    &self.series(&key, 1),
+                    &on_expand,
+                    &on_range,
                 ));
             }
         }
@@ -2053,10 +2188,14 @@ impl DetailView {
             .and_then(|workbench| workbench.read(cx).cluster())
             .map(|cluster| cluster.metric_history(&self.uid))
             .unwrap_or_default();
-        let cpu_points = self.chart_points(MetricKind::Cpu, &history);
-        let mem_points = self.chart_points(MetricKind::Mem, &history);
-        let rx_points = self.chart_points(MetricKind::Rx, &history);
-        let tx_points = self.chart_points(MetricKind::Tx, &history);
+        let cpu_slot = ChartSlot::Metric(MetricKind::Cpu);
+        let mem_slot = ChartSlot::Metric(MetricKind::Mem);
+        let rx_slot = ChartSlot::Metric(MetricKind::Rx);
+        let tx_slot = ChartSlot::Metric(MetricKind::Tx);
+        let cpu_points = self.chart_points(&cpu_slot, metric_points(&history, MetricKind::Cpu));
+        let mem_points = self.chart_points(&mem_slot, metric_points(&history, MetricKind::Mem));
+        let rx_points = self.chart_points(&rx_slot, metric_points(&history, MetricKind::Rx));
+        let tx_points = self.chart_points(&tx_slot, metric_points(&history, MetricKind::Tx));
         let (on_expand, on_range) = chart_handlers(cx);
         let cpu_overlays: Vec<ChartOverlay> = [
             ("requests", p.orange, total_request_cpu),
@@ -2079,45 +2218,49 @@ impl DetailView {
         let no_overlays: Vec<ChartOverlay> = Vec::new();
         let cpu_chart = MetricChartData {
             kind: MetricKind::Cpu,
+            slot: cpu_slot.clone(),
             id: format!("node-cpu-chart-{}", self.uid),
             points: &cpu_points,
             ceiling: capacity_cpu,
             overlays: &cpu_overlays,
-            expanded: self.expanded_metrics[MetricKind::Cpu.index()],
-            range: self.chart_ranges[MetricKind::Cpu.index()],
+            expanded: self.expanded_charts.contains(&cpu_slot),
+            range: self.chart_range(&cpu_slot),
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
         let mem_chart = MetricChartData {
             kind: MetricKind::Mem,
+            slot: mem_slot.clone(),
             id: format!("node-mem-chart-{}", self.uid),
             points: &mem_points,
             ceiling: capacity_mem,
             overlays: &mem_overlays,
-            expanded: self.expanded_metrics[MetricKind::Mem.index()],
-            range: self.chart_ranges[MetricKind::Mem.index()],
+            expanded: self.expanded_charts.contains(&mem_slot),
+            range: self.chart_range(&mem_slot),
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
         let rx_chart = MetricChartData {
             kind: MetricKind::Rx,
+            slot: rx_slot.clone(),
             id: format!("node-rx-chart-{}", self.uid),
             points: &rx_points,
             ceiling: 0,
             overlays: &no_overlays,
-            expanded: self.expanded_metrics[MetricKind::Rx.index()],
-            range: self.chart_ranges[MetricKind::Rx.index()],
+            expanded: self.expanded_charts.contains(&rx_slot),
+            range: self.chart_range(&rx_slot),
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
         let tx_chart = MetricChartData {
             kind: MetricKind::Tx,
+            slot: tx_slot.clone(),
             id: format!("node-tx-chart-{}", self.uid),
             points: &tx_points,
             ceiling: 0,
             overlays: &no_overlays,
-            expanded: self.expanded_metrics[MetricKind::Tx.index()],
-            range: self.chart_ranges[MetricKind::Tx.index()],
+            expanded: self.expanded_charts.contains(&tx_slot),
+            range: self.chart_range(&tx_slot),
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
@@ -3875,6 +4018,8 @@ fn container_card(
     container: &ContainerInfo,
     cpu_series: &[f32],
     mem_series: &[f32],
+    cpu_chart: &MetricChartData<'_>,
+    mem_chart: &MetricChartData<'_>,
 ) -> AnyElement {
     let state_color = match container.state.as_str() {
         "running" if container.ready => p.success,
@@ -4029,7 +4174,7 @@ fn container_card(
                     cpu_series,
                     p.accent,
                     format_cpu,
-                    None,
+                    Some(cpu_chart),
                 ))
                 .child(metric_line(
                     p,
@@ -4040,7 +4185,7 @@ fn container_card(
                     mem_series,
                     p.purple,
                     format_mem,
-                    None,
+                    Some(mem_chart),
                 )),
         )
         .into_any_element()
@@ -4275,14 +4420,30 @@ fn chart_handlers(
     cx: &mut gpui_kit::Context<DetailView>,
 ) -> (ExpandHandler, RangeHandler) {
     let expand = cx.entity().downgrade();
-    let on_expand: ExpandHandler = std::rc::Rc::new(move |kind, _, cx| {
-        let _ = expand.update(cx, |this, cx| this.toggle_metric_chart(kind, cx));
+    let on_expand: ExpandHandler = std::rc::Rc::new(move |slot, _, cx| {
+        let _ = expand.update(cx, |this, cx| this.toggle_metric_chart(slot, cx));
     });
     let range = cx.entity().downgrade();
-    let on_range: RangeHandler = std::rc::Rc::new(move |kind, next, cx| {
-        let _ = range.update(cx, |this, cx| this.set_chart_range(kind, next, cx));
+    let on_range: RangeHandler = std::rc::Rc::new(move |slot, next, cx| {
+        let _ = range.update(cx, |this, cx| this.set_chart_range(slot, next, cx));
     });
     (on_expand, on_range)
+}
+
+/// Live container samples do not carry timestamps; space the stored tail at
+/// the same 30 second cadence the Pod history uses so the chart has a real
+/// time axis while Prometheus is absent.
+fn live_series_points(series: &[f32]) -> Vec<(u64, f32)> {
+    let now = now_secs().max(0) as u64;
+    let len = series.len();
+    series
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let age = ((len - 1 - index) as u64).saturating_mul(30);
+            (now.saturating_sub(age), *value)
+        })
+        .collect()
 }
 
 fn pod_history_points(
@@ -4363,6 +4524,7 @@ fn chart_glyph(color: gpui_kit::Rgba) -> AnyElement {
 
 fn chart_toggle(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>) -> AnyElement {
     let on_expand = chart.on_expand.clone();
+    let slot = chart.slot.clone();
     let kind = chart.kind;
     let color = if chart.expanded { p.accent } else { p.text_muted };
     div()
@@ -4377,7 +4539,7 @@ fn chart_toggle(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>) -> An
         .cursor_pointer()
         .hover(|el| el.bg(p.hover))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            on_expand(kind, window, cx)
+            on_expand(slot.clone(), window, cx)
         })
         .child(chart_glyph(color))
         .into_any_element()
@@ -4425,12 +4587,14 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
         })
         .collect();
     let on_range = chart.on_range.clone();
+    let chart_slot = chart.slot.clone();
     let kind = chart.kind;
     let chips: Vec<AnyElement> = ChartRange::ALL
         .iter()
         .map(|range| {
             let active = *range == chart.range;
             let on_range = on_range.clone();
+            let chip_slot = chart_slot.clone();
             let range = *range;
             div()
                 .id(SharedString::from(format!("{}-range-{}", chart.id, range.label())))
@@ -4442,7 +4606,9 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
                 .text_color(if active { p.text } else { p.text_faint })
                 .bg(if active { p.accent_soft } else { p.elevated })
                 .hover(|el| el.bg(p.hover))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| on_range(kind, range, cx))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    on_range(chip_slot.clone(), range, cx)
+                })
                 .child(range.label())
                 .into_any_element()
         })
@@ -4458,10 +4624,11 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
             .child("No samples in this range yet")
             .into_any_element()
     } else {
-        // Request, limit and capacity are constant thresholds. Reference lines
-        // are dashed by the chart primitive, so they read apart from the solid
-        // measured series instead of looking like another time series.
-        let mut series = LineChart::new(points.clone())
+        // Request, limit and capacity are constant thresholds. Draw them as
+        // coloured dashed rules over the plot so each line keeps the colour of
+        // its legend entry; the chart primitive's own reference line is fixed
+        // to the muted foreground colour.
+        let series = LineChart::new(points.clone())
             .id(chart.id.clone())
             .x(|point| point.0.clone())
             .y(|point| point.1)
@@ -4474,15 +4641,33 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
             .name(kind.label())
             .tick_margin(4)
             .appear(false);
-        for overlay in chart.overlays {
-            series = series.reference_line(overlay.value as f32);
-        }
-        div()
+        // The chart's plot area: 130 px tall, 18 px reserved for the x axis,
+        // 10 px padding at the top, and the value-axis gutter on the left.
+        let plot_left = [0.0f64, ceiling as f64 * 0.5, ceiling as f64]
+            .into_iter()
+            .map(|value| kind.format(value).chars().count() as f32 * 5.8 + 4.0)
+            .fold(32.0f32, f32::max);
+        let mut plot = div()
             .relative()
             .h(px(130.0))
             .w_full()
-            .child(series)
-            .into_any_element()
+            .child(series);
+        for overlay in chart.overlays {
+            let fraction = (overlay.value as f32 / ceiling).clamp(0.0, 1.0);
+            let top = 112.0 - fraction * 102.0;
+            plot = plot.child(
+                div()
+                    .absolute()
+                    .left(px(plot_left))
+                    .right(px(0.0))
+                    .top(px(top))
+                    .h(px(0.0))
+                    .border_t_1()
+                    .border_dashed()
+                    .border_color(overlay.color),
+            );
+        }
+        plot.into_any_element()
     };
     div()
         .flex()

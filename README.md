@@ -168,7 +168,9 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   menus scroll instead of clipping a long kubeconfig or namespace list.
 - Expanded metric charts keep an independent time range per metric (30m/1h/3h/8h/12h), query
   Prometheus history for that interval when a Prometheus provider is active, and fall back to
-  live in-memory samples without one. Request, limit and capacity thresholds are dashed.
+  live in-memory samples without one. Container CPU/memory cards expand with the same chart and
+  query container-specific history. Request, limit and capacity thresholds are dashed in the
+  same colour as their legend entries.
   Drawer text joins one selection document so it can be selected and copied with Ctrl/Cmd+C,
   and Pod CPU/memory sparkline controls sit at the right edge of their rows.
 - Pod and Node tables and drawers show CPU in millicores (always suffixed `m`, never an unlabelled

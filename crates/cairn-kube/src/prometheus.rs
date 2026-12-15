@@ -137,6 +137,43 @@ impl PrometheusClient {
         })
     }
 
+    /// CPU and memory history for one container, used by the container cards
+    /// in the Pod drawer. Network columns stay empty.
+    pub fn container_history(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: &str,
+        start: u64,
+        end: u64,
+        step: u64,
+    ) -> Result<PodHistory, String> {
+        let cpu = self.query_range(
+            &cpu_container_history_query(namespace, pod, container),
+            start,
+            end,
+            step,
+        )?;
+        let memory = self.query_range(
+            &memory_container_history_query(namespace, pod, container),
+            start,
+            end,
+            step,
+        )?;
+        Ok(PodHistory {
+            cpu: cpu
+                .into_iter()
+                .map(|(at, cores)| (at, (cores * 1000.0).round() as i64))
+                .collect(),
+            memory: memory
+                .into_iter()
+                .map(|(at, bytes)| (at, (bytes / (1024.0 * 1024.0)).round() as i64))
+                .collect(),
+            rx: Vec::new(),
+            tx: Vec::new(),
+        })
+    }
+
     fn query_range(
         &self,
         expression: &str,
@@ -486,6 +523,24 @@ fn tx_history_query(namespace: &str, pod: &str) -> String {
     let pod = escape_label(pod);
     format!(
         r#"sum(rate(container_network_transmit_bytes_total{{namespace="{ns}",pod="{pod}",interface!="lo"}}[1m]))"#
+    )
+}
+
+fn cpu_container_history_query(namespace: &str, pod: &str, container: &str) -> String {
+    let ns = escape_label(namespace);
+    let pod = escape_label(pod);
+    let container = escape_label(container);
+    format!(
+        r#"sum(rate(container_cpu_usage_seconds_total{{namespace="{ns}",pod="{pod}",container="{container}"}}[1m]))"#
+    )
+}
+
+fn memory_container_history_query(namespace: &str, pod: &str, container: &str) -> String {
+    let ns = escape_label(namespace);
+    let pod = escape_label(pod);
+    let container = escape_label(container);
+    format!(
+        r#"sum(container_memory_working_set_bytes{{namespace="{ns}",pod="{pod}",container="{container}"}})"#
     )
 }
 
@@ -844,6 +899,17 @@ mod tests {
         assert!(query.contains(r#"namespace="team\"a""#));
         assert!(query.contains(r#"pod="api-0""#));
         assert!(query.contains("[1m]"));
+    }
+
+    #[test]
+    fn container_history_filters_the_named_container() {
+        let query = cpu_container_history_query("payments", "checkout-4k2m", "app");
+        assert!(query.contains(r#"namespace="payments""#));
+        assert!(query.contains(r#"pod="checkout-4k2m""#));
+        assert!(query.contains(r#"container="app""#));
+        let memory = memory_container_history_query("payments", "checkout-4k2m", "app");
+        assert!(memory.contains("container_memory_working_set_bytes"));
+        assert!(memory.contains(r#"container="app""#));
     }
 
 }
