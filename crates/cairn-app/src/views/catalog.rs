@@ -1,11 +1,11 @@
 //! The catalog: every kind the cluster serves, as a browsable grid.
+use cairn_ui::theme::px;
 
 use cairn_core::Context as CoreContext;
 use cairn_ui::theme::{RADIUS, kind_color, palette};
 use cairn_ui::widget::{badge, empty, icon};
 use gpui_kit::{
-    AnyElement, App, MouseButton, Render, SharedString, WeakEntity, Window, div, prelude::*, px,
-};
+    AnyElement, MouseButton, Render, SharedString, WeakEntity, Window, div, prelude::*, };
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
@@ -98,6 +98,7 @@ impl Render for CatalogView {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .occlude()
             .overflow_y_scroll()
             .p(px(18.0))
             .gap(px(16.0))

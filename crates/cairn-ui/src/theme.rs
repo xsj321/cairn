@@ -4,7 +4,49 @@
 //! YAML — so the theme optimises for legibility at small sizes and for status
 //! colour that is unambiguous at a glance, not for decoration.
 
-use gpui_kit::{App, Global, Rgba, px, rgb};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use gpui_kit::{App, Global, Pixels, Rgba, rgb};
+
+/// Application-level UI scale in thousandths, independent of the display's
+/// device-pixel ratio. Layout code calls [`px`] so one multiplier resizes the
+/// whole workbench; the OS DPI scale is applied on top by GPUI itself.
+static UI_SCALE: AtomicU32 = AtomicU32::new(1000);
+
+/// Replace every metric in the UI with a scaled metric.
+pub fn set_ui_scale(scale: f32) {
+    let scale = scale.clamp(0.75, 2.0);
+    UI_SCALE.store((scale * 1000.0).round() as u32, Ordering::Relaxed);
+}
+
+/// The active UI multiplier.
+pub fn ui_scale() -> f32 {
+    UI_SCALE.load(Ordering::Relaxed) as f32 / 1000.0
+}
+
+/// Automatic scale for a logical viewport height. DPI scaling already makes a
+/// 4K display at 200% look like 1080p, so only the remaining logical size is
+/// considered here: 1080p stays at 1.0, 1440p grows to 1.33, 4K at 100% to 2.0.
+pub fn auto_scale_for_height(logical_height: f32) -> f32 {
+    if logical_height <= 0.0 {
+        1.0
+    } else {
+        (logical_height / 1080.0).clamp(1.0, 2.0)
+    }
+}
+
+/// Scaled logical pixels. Every view uses this instead of `gpui::px`.
+pub fn px(value: f32) -> Pixels {
+    gpui_kit::px(value * ui_scale())
+}
+
+/// The application icon shared with the desktop shortcut and the taskbar.
+pub fn brand_image() -> gpui_kit::Image {
+    gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        include_bytes!("../../../installer/cairn-256.png").to_vec(),
+    )
+}
 
 /// A complete palette. `Copy` so callers can take it out of the global without
 /// holding a borrow on `App`.
@@ -199,7 +241,7 @@ pub fn is_dark(cx: &App) -> bool {
 
 // ---- metrics ---------------------------------------------------------------
 
-pub const SIDEBAR_WIDTH: f32 = 232.0;
+pub const SIDEBAR_WIDTH: f32 = 248.0;
 pub const RAIL_WIDTH: f32 = 52.0;
 pub const TOPBAR_HEIGHT: f32 = 46.0;
 pub const TABBAR_HEIGHT: f32 = 38.0;

@@ -4,6 +4,7 @@
 //! to the API server through `KubeClient::create`. In DEMO mode it changes only
 //! the in-memory simulator store. The pane says which one it did, because the
 //! paper's emission boundary (§6.1) does not allow a POST to be undone.
+use cairn_ui::theme::px;
 
 use cairn_core::Context as CoreContext;
 use cairn_kube::object::{Resource, jstr};
@@ -12,7 +13,7 @@ use cairn_ui::widget::icon;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::{
     AnyElement, App, Entity, MouseButton, Render, SharedString, WeakEntity, Window, div,
-    prelude::*, px, relative,
+    prelude::*, relative,
 };
 use gpui_kit::assets::IconName;
 

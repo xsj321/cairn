@@ -32,6 +32,12 @@ struct Prefs {
     /// Width of the detail drawer in logical pixels.
     detail_width: f32,
     ai_width: f32,
+    /// Operator UI scale multiplier; 0 means automatic, based on the window size.
+    ui_scale: f32,
+    /// Short display names for kubeconfig contexts, keyed by context name.
+    cluster_aliases: BTreeMap<String, String>,
+    /// Whether the resource rail shows labels next to icons.
+    rail_expanded: bool,
 }
 
 impl Default for Prefs {
@@ -47,6 +53,9 @@ impl Default for Prefs {
             pinned: BTreeSet::new(),
             detail_width: DEFAULT_DETAIL_WIDTH,
             ai_width: DEFAULT_AI_WIDTH,
+            ui_scale: 0.0,
+            cluster_aliases: BTreeMap::new(),
+            rail_expanded: true,
         }
     }
 }
@@ -128,6 +137,29 @@ fn decode(text: &str) -> Prefs {
         .and_then(|width| width.as_f64())
         .map(|width| (width as f32).clamp(MIN_AI_WIDTH, 720.0))
         .unwrap_or(DEFAULT_AI_WIDTH);
+    prefs.ui_scale = value
+        .get("ui_scale")
+        .and_then(|scale| scale.as_f64())
+        .map(|scale| {
+            let scale = scale as f32;
+            if scale <= 0.0 {
+                0.0
+            } else {
+                scale.clamp(0.75, 2.0)
+            }
+        })
+        .unwrap_or(0.0);
+    prefs.rail_expanded = value
+        .get("rail_expanded")
+        .and_then(|expanded| expanded.as_bool())
+        .unwrap_or(true);
+    if let Some(aliases) = value.get("cluster_aliases").and_then(|a| a.as_object()) {
+        for (context, alias) in aliases {
+            if let Some(alias) = alias.as_str().map(str::trim).filter(|a| !a.is_empty()) {
+                prefs.cluster_aliases.insert(context.clone(), alias.to_string());
+            }
+        }
+    }
     prefs.pinned = value
         .get("pinned")
         .and_then(|pinned| pinned.as_array())
@@ -236,6 +268,22 @@ fn encode(prefs: &Prefs) -> String {
         "detail_width".into(),
         serde_json::json!(prefs.detail_width),
     );
+    document.insert("ui_scale".into(), serde_json::json!(prefs.ui_scale));
+    document.insert(
+        "rail_expanded".into(),
+        serde_json::Value::Bool(prefs.rail_expanded),
+    );
+    if !prefs.cluster_aliases.is_empty() {
+        let aliases: serde_json::Map<String, serde_json::Value> = prefs
+            .cluster_aliases
+            .iter()
+            .map(|(context, alias)| (context.clone(), serde_json::Value::String(alias.clone())))
+            .collect();
+        document.insert(
+            "cluster_aliases".into(),
+            serde_json::Value::Object(aliases),
+        );
+    }
     if !prefs.pinned.is_empty() {
         document.insert(
             "pinned".into(),
@@ -366,6 +414,64 @@ pub fn set_ai_width(width: f32) {
         return;
     };
     prefs.ai_width = width.clamp(MIN_AI_WIDTH, 720.0);
+    save(&prefs);
+}
+
+/// Operator UI scale; 0 means automatic.
+pub fn ui_scale() -> f32 {
+    store().lock().map(|prefs| prefs.ui_scale).unwrap_or(0.0)
+}
+
+pub fn set_ui_scale(scale: f32) {
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    prefs.ui_scale = if scale <= 0.0 {
+        0.0
+    } else {
+        scale.clamp(0.75, 2.0)
+    };
+    save(&prefs);
+}
+
+/// Short display name the operator gave to a cluster context, if any.
+pub fn cluster_alias(context: &str) -> Option<String> {
+    store()
+        .lock()
+        .ok()
+        .and_then(|prefs| prefs.cluster_aliases.get(context).cloned())
+}
+
+pub fn set_cluster_alias(context: &str, alias: Option<String>) {
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    let alias = alias
+        .map(|alias| alias.trim().to_string())
+        .filter(|alias| !alias.is_empty());
+    match alias {
+        Some(alias) => {
+            prefs.cluster_aliases.insert(context.to_string(), alias);
+        }
+        None => {
+            prefs.cluster_aliases.remove(context);
+        }
+    }
+    save(&prefs);
+}
+
+pub fn rail_expanded() -> bool {
+    store()
+        .lock()
+        .map(|prefs| prefs.rail_expanded)
+        .unwrap_or(true)
+}
+
+pub fn set_rail_expanded(expanded: bool) {
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    prefs.rail_expanded = expanded;
     save(&prefs);
 }
 

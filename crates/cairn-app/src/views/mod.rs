@@ -38,6 +38,8 @@ pub struct PaneSeed {
     pub cluster: Option<ClusterHandle>,
     /// The active namespace filter, if one is set.
     pub namespace: Option<String>,
+    /// A resource target (for example `pod/api`) a pane was opened with.
+    pub target: Option<String>,
 }
 
 impl PaneSeed {

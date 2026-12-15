@@ -4,6 +4,7 @@
 //! `/api/v1/namespaces/{ns}/pods/{pod}/log`. Against the simulator the stream is
 //! synthesised, but the pane — filters, levels, follow mode, virtualised rows —
 //! is the pane that a live stream would feed.
+use cairn_ui::theme::px;
 
 use std::time::{Duration, Instant};
 
@@ -13,8 +14,7 @@ use cairn_ui::widget::code::{LogLevel, LogLine, log_view};
 use cairn_ui::widget::{badge, dot, icon, icon_button};
 use gpui_kit::{
     AnyElement, App, Entity, MouseButton, Render, ScrollStrategy, UniformListScrollHandle,
-    WeakEntity, Window, div, prelude::*, px,
-};
+    WeakEntity, Window, div, prelude::*, };
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;

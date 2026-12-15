@@ -11,7 +11,6 @@ mod startup;
 mod state;
 mod views;
 
-use gpui_kit::prelude::*;
 use gpui_kit::{Bounds, px, size};
 
 fn main() {
@@ -69,6 +68,18 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             cairn_ui::theme::init(cx);
+            // Scale the workbench for the display it opens on. The configured
+            // multiplier wins; zero means automatic, keyed to the logical height.
+            let auto = cx
+                .primary_display()
+                .map(|display| {
+                    cairn_ui::theme::auto_scale_for_height(f32::from(
+                        display.bounds().size.height,
+                    ))
+                })
+                .unwrap_or(1.0);
+            let configured = prefs::ui_scale();
+            cairn_ui::theme::set_ui_scale(if configured > 0.0 { configured } else { auto });
 
             // Size to the display we actually have: an IDE that opens larger than
             // the screen is an IDE whose status bar you never see.
@@ -88,7 +99,6 @@ fn main() {
             startup::open_workbench(cx, bounds, requested);
         });
 }
-
 
 /// Hide the console Windows allocated for this console-subsystem process, then
 /// detach from it. Doing both matters: hiding avoids a visible flash, detaching

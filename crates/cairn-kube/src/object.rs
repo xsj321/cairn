@@ -156,10 +156,18 @@ pub fn format_mem(mib: i64) -> String {
     }
 }
 
-/// CPU usage in the table: always millicores, so `1500m` cannot be mistaken for
-/// 1.5 of some other unit. (The compact [`format_cpu`] is for capacity labels.)
+/// CPU usage in the table. Sub-core values stay in millicores, while values
+/// above one core use cores with trailing zeros trimmed so `1500m` reads as
+/// `1.5 cores` instead of an unreadable four-digit millicore count.
 pub fn format_cpu_usage(millis: i64) -> String {
-    format!("{millis}m")
+    if millis >= 1000 {
+        let cores = millis as f64 / 1000.0;
+        let text = format!("{cores:.2}");
+        let text = text.trim_end_matches('0').trim_end_matches('.');
+        format!("{text} cores")
+    } else {
+        format!("{millis}m")
+    }
 }
 
 /// Table cells distinguish "not measured" from a real zero.
@@ -173,6 +181,33 @@ fn format_mem_cell(v: &Value) -> String {
     jint(v, "metrics.memory_mib")
         .map(format_mem)
         .unwrap_or_else(|| "—".into())
+}
+
+/// Sum of memory limits declared by the pod's containers, when every container
+/// that declares one uses a parseable quantity.
+fn pod_memory_limit_mib(v: &Value) -> Option<i64> {
+    let mut total = 0i64;
+    for container in jarr(v, "spec.containers") {
+        let Some(raw) = path_get(container, "resources.limits.memory").and_then(|value| value.as_str())
+        else {
+            continue;
+        };
+        total += crate::metrics::parse_memory_mib(raw)?;
+    }
+    (total > 0).then_some(total)
+}
+
+fn pod_memory_cell(v: &Value) -> String {
+    let Some(usage) = jint(v, "metrics.memory_mib") else {
+        return "—".into();
+    };
+    match pod_memory_limit_mib(v) {
+        Some(limit) => {
+            let percent = (usage as f64 / limit as f64 * 100.0).round() as i64;
+            format!("{} / {} ({percent}%)", format_mem(usage), format_mem(limit))
+        }
+        None => format_mem(usage),
+    }
 }
 
 fn net_rx(v: &Value) -> String {
@@ -321,7 +356,16 @@ fn pod_ready(v: &Value) -> String {
         .iter()
         .filter(|c| jbool(c, "ready").unwrap_or(false))
         .count();
-    format!("{ready}/{total}")
+    let percent = if total == 0 {
+        0
+    } else {
+        (ready as f64 / total as f64 * 100.0).round() as i64
+    };
+    format!("{ready}/{total} · {percent}%")
+}
+
+pub fn pod_restart_count(v: &Value) -> i64 {
+    pod_restarts(v)
 }
 
 fn pod_restarts(v: &Value) -> i64 {
@@ -374,7 +418,7 @@ fn pod_ports(v: &Value) -> String {
     if ports.is_empty() {
         "—".into()
     } else {
-        ports.join(",")
+        format!("{} · {}", ports.len(), ports.join(", "))
     }
 }
 
@@ -506,18 +550,18 @@ fn int_field(v: &Value, path: &str) -> String {
 static POD_COLUMNS: &[Column] = &[
     Column::text("Name", 220.0, name),
     Column::text("Namespace", 120.0, namespace),
-    Column::text("Ready", 60.0, pod_ready),
+    Column::text("Ready", 110.0, pod_ready),
     Column::text("Status", 130.0, pod_status),
     Column::numeric("Restarts", 72.0, |v| pod_restarts(v).to_string(), pod_restarts),
-    Column::numeric("CPU", 72.0, format_cpu_cell, pod_cpu),
-    Column::numeric("Memory", 84.0, format_mem_cell, pod_mem),
+    Column::numeric("CPU", 96.0, format_cpu_cell, pod_cpu),
+    Column::numeric("Memory", 180.0, pod_memory_cell, pod_mem),
     Column::numeric("Net In", 92.0, net_rx, |v| {
         jint(v, "metrics.network_rx_bps").unwrap_or(0)
     }),
     Column::numeric("Net Out", 92.0, net_tx, |v| {
         jint(v, "metrics.network_tx_bps").unwrap_or(0)
     }),
-    Column::text("Ports", 110.0, pod_ports),
+    Column::text("Ports", 160.0, pod_ports),
     Column::text("Node", 128.0, pod_node),
     Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
@@ -1065,16 +1109,29 @@ mod display_tests {
     use serde_json::json;
 
     #[test]
-    fn cpu_usage_is_expressed_in_millicores_at_every_scale() {
+    fn cpu_usage_switches_to_cores_above_one_core() {
         assert_eq!(format_cpu_usage(0), "0m");
         assert_eq!(format_cpu_usage(250), "250m");
-        assert_eq!(format_cpu_usage(1500), "1500m");
+        assert_eq!(format_cpu_usage(1500), "1.5 cores");
+        assert_eq!(format_cpu_usage(2000), "2 cores");
+    }
+
+    #[test]
+    fn pod_memory_shows_usage_against_limit() {
+        let pod = json!({
+            "spec": { "containers": [ { "resources": { "limits": { "memory": "1Gi" } } } ] },
+            "metrics": { "memory_mib": 256 }
+        });
+        assert_eq!(pod_memory_cell(&pod), "256 MiB / 1.0 GiB (25%)");
+        let no_limit = json!({ "metrics": { "memory_mib": 256 }, "spec": { "containers": [] } });
+        assert_eq!(pod_memory_cell(&no_limit), "256 MiB");
     }
 
     #[test]
     fn missing_metrics_are_a_dash_not_zero() {
         assert_eq!(format_cpu_cell(&json!({})), "—");
         assert_eq!(format_mem_cell(&json!({})), "—");
+        assert_eq!(pod_memory_cell(&json!({})), "—");
         assert_eq!(net_rx(&json!({})), "—");
         assert_eq!(net_tx(&json!({})), "—");
     }

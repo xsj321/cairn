@@ -10,6 +10,7 @@
 //! second calls `Cairn::apply_ai_action`, which validates the target and either
 //! performs a real API write or mutates the simulator. The model cannot execute
 //! anything by itself.
+use cairn_ui::theme::px;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -25,8 +26,7 @@ use cairn_ui::widget::{badge, icon, TextBox};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelectionHandle;
 use gpui_kit::{
-    AnyElement, App, Entity, Render, ScrollHandle, WeakEntity, Window, div, prelude::*, px,
-};
+    AnyElement, App, Entity, Render, ScrollHandle, WeakEntity, Window, div, prelude::*, };
 
 use crate::app::Cairn;
 use super::markdown;
@@ -531,6 +531,7 @@ impl AssistantView {
             .flex_col()
             .flex_shrink_0()
             .max_h(px(190.0))
+            .occlude()
             .overflow_y_scroll()
             .border_t_1()
             .border_color(p.border)
@@ -654,6 +655,7 @@ impl AssistantView {
             .flex_shrink_0()
             .id("ai-question-card")
             .max_h(px(300.0))
+            .occlude()
             .overflow_y_scroll()
             .bg(p.purple.opacity(0.08))
             .border_t_1()
@@ -1576,6 +1578,7 @@ impl Render for AssistantView {
             .id("ai-transcript")
             .flex_1()
             .min_h_0()
+            .occlude()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(
@@ -1957,6 +1960,7 @@ fn reasoning_block(text: &str, p: cairn_ui::theme::Palette) -> AnyElement {
             div()
                 .id("ai-reasoning")
                 .max_h(px(220.0))
+                .occlude()
                 .overflow_y_scroll()
                 .text_size(px(10.5))
                 .text_color(p.text_muted)

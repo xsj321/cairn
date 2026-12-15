@@ -1,10 +1,11 @@
 //! Small presentation pieces shared by every screen.
+use crate::theme::px;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use gpui_kit::{App, ClipboardItem, IntoElement, MouseDownEvent, MouseButton, Rgba, SharedString, Window, div, prelude::*, px, svg};
-use gpui_kit::assets::{IconName, IconNamed};
+use gpui_kit::{App, ClipboardItem, IntoElement, MouseDownEvent, MouseButton, Rgba, SharedString, Window, div, prelude::*, svg};
+use gpui_kit::assets::IconName;
 
 use crate::theme::{FONT_MONO, FONT_UI, RADIUS};
 

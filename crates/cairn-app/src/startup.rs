@@ -216,7 +216,7 @@ pub fn open_workbench(cx: &mut App, bounds: Bounds<Pixels>, requested: Option<Si
         }),
         titlebar: Some(TitlebarOptions {
             title: Some("Cairn".into()),
-            appears_transparent: false,
+            appears_transparent: true,
             traffic_light_position: None,
         }),
         ..Default::default()

@@ -4,6 +4,7 @@
 //! the Composition inspector reads. Extensions are not a separate subsystem —
 //! disabling one here only flips an `Entry::disabled` flag, and the loader does
 //! the rest.
+use cairn_ui::theme::px;
 
 use cairn_core::Context as CoreContext;
 use cairn_ext::{ExtensionManifest, ModuleKind};
@@ -11,8 +12,7 @@ use cairn_ui::theme::{FONT_MONO, Palette, palette};
 use cairn_ui::widget::{badge, dot, icon};
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    AnyElement, MouseButton, Render, SharedString, WeakEntity, Window, div, prelude::*, px,
-};
+    AnyElement, MouseButton, Render, SharedString, WeakEntity, Window, div, prelude::*, };
 
 use crate::app::{Cairn, panel_icon};
 
@@ -356,6 +356,7 @@ impl Render for ExtensionsView {
                     .flex_1()
                     .min_h_0()
                     .flex_col()
+                    .occlude()
                     .overflow_y_scroll()
                     .children(rows),
             )

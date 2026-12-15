@@ -10,6 +10,7 @@
 //! create a new revision Secret and mark the previous one superseded. Faking
 //! that by editing a Secret would leave the workloads untouched. DEMO has no
 //! real cluster, so writes are disabled there instead of being simulated (§6.1).
+use cairn_ui::theme::px;
 
 use std::process::Command;
 use std::sync::Arc;
@@ -21,8 +22,7 @@ use cairn_ui::widget::table::{Cell, Row, TableColumn, data_table};
 use cairn_ui::widget::{TextBox, badge, empty, icon, kv_mono};
 use gpui_kit::{
     AnyElement, App, Entity, MouseButton, Render, SharedString, UniformListScrollHandle,
-    WeakEntity, Window, div, prelude::*, px,
-};
+    WeakEntity, Window, div, prelude::*, };
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
@@ -598,7 +598,7 @@ impl Render for HelmView {
         // the available width on high-DPI screens.
         let viewport = window.viewport_size();
         let available = f32::from(viewport.width)
-            - (cairn_ui::theme::RAIL_WIDTH + cairn_ui::theme::SIDEBAR_WIDTH)
+            - (crate::app::rail_width() + cairn_ui::theme::SIDEBAR_WIDTH)
             - 8.0;
         let all_columns = vec![
             TableColumn::new("Release", 180.0).flexible(),
@@ -627,6 +627,7 @@ impl Render for HelmView {
                 .map(|row| Row {
                     id: row.id.clone(),
                     cells: row.cells.iter().take(visible).cloned().collect(),
+                    selected: false,
                 })
                 .collect::<Vec<_>>(),
         );
@@ -746,7 +747,7 @@ impl Render for HelmView {
                     selected.map(SharedString::from),
                     None,
                     self.scroll.clone(),
-                    move |index: usize, _window, cx| {
+                    move |index: usize, _button, _click_count, _modifiers, _window, cx| {
                         let _ = list.update(cx, |this, cx| {
                             this.selected = this
                                 .releases
@@ -757,6 +758,8 @@ impl Render for HelmView {
                         });
                     },
                     |_index: usize, _window, _cx| {},
+                    None,
+                    None,
                     None,
                 ))
             })

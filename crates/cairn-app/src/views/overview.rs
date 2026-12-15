@@ -1,5 +1,6 @@
 //! The cluster overview: the first screen, and the one that has to answer
 //! "is anything wrong?" in under a second.
+use cairn_ui::theme::px;
 
 use cairn_core::Context as CoreContext;
 use cairn_kube::object::{
@@ -9,8 +10,7 @@ use cairn_kube::object::{
 use cairn_ui::theme::{FONT_MONO, RADIUS, palette};
 use cairn_ui::widget::{badge, dot, empty, icon};
 use gpui_kit::{
-    AnyElement, App, MouseButton, Render, WeakEntity, Window, div, prelude::*, px,
-};
+    AnyElement, App, MouseButton, Render, WeakEntity, Window, div, prelude::*, };
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
@@ -162,7 +162,15 @@ impl Render for OverviewView {
                     .border_b_1()
                     .border_color(p.border_soft)
                     .child(dot(p.success, 6.0))
-                    .child(div().w(px(110.0)).text_size(px(11.5)).child(node.name.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .child(node.name.clone()),
+                    )
                     .child(
                         div()
                             .text_size(px(10.0))
@@ -231,6 +239,7 @@ impl Render for OverviewView {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .occlude()
             .overflow_y_scroll()
             .p(px(16.0))
             .gap(px(14.0))

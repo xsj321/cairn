@@ -1,4 +1,5 @@
 //! The detail drawer: everything about one object, without leaving the list.
+use cairn_ui::theme::px;
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
@@ -21,7 +22,7 @@ use gpui_kit::component::chart::LineChart;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Entity, MouseButton, Render, ScrollHandle, SharedString,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, relative,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, relative,
 };
 use gpui_kit::assets::IconName;
 
@@ -898,6 +899,7 @@ impl DetailView {
         let pod_namespace = resource.namespace.clone().unwrap_or_default();
         let pod_name = resource.name.clone();
         let is_pod = resource.kind == "Pod";
+        let is_service = resource.kind == "Service";
 
         div()
             .flex()
@@ -1340,6 +1342,26 @@ impl DetailView {
                     },
                 ))
             })
+            .when(is_pod || is_service, |el| {
+                let target = if is_pod {
+                    format!("pod/{}", pod_name)
+                } else {
+                    format!("service/{}", pod_name)
+                };
+                let weak = self.workbench.clone();
+                el.child(action_button(
+                    "open-forward",
+                    IconName::Plug,
+                    "Forward",
+                    p.accent,
+                    move |_, window, cx| {
+                        let target = target.clone();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_port_forward(target, window, cx);
+                        });
+                    },
+                ))
+            })
             .child(div().flex_1())
             .child(
                 div()
@@ -1432,6 +1454,7 @@ impl DetailView {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .occlude()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .px(px(12.0))
@@ -2998,6 +3021,7 @@ impl DetailView {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .occlude()
             .overflow_y_scroll()
             .track_scroll(&self.events_scroll)
             .child(
@@ -3033,6 +3057,7 @@ impl DetailView {
             .flex_col()
             .max_h(px(180.0))
             .min_h_0()
+            .occlude()
             .overflow_y_scroll()
             .track_scroll(&self.events_scroll)
             .child(
