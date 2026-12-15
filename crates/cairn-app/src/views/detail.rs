@@ -1,7 +1,7 @@
 //! The detail drawer: everything about one object, without leaving the list.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use cairn_core::Context as CoreContext;
@@ -13,10 +13,11 @@ use cairn_kube::object::{
 };
 use cairn_ui::theme::{FONT_MONO, RADIUS, palette};
 use cairn_ui::widget::{
-    badge, copy_button, dot, empty, icon, icon_button, kv, kv_mono, section_title, segmented,
+    badge, begin_text_selection, copy_button, dot, empty, icon, icon_button, kv, kv_mono,
+    section_title, segmented, selectable_text,
 };
 use cairn_ui::widget::code::yaml_view;
-use gpui_kit::base::{Scrollbar, ScrollbarMode};
+use gpui_kit::base::{Scrollbar, ScrollbarMode, TextSelectionHandle};
 use gpui_kit::component::chart::LineChart;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::{
@@ -98,7 +99,7 @@ fn watch_pending_action(
     .detach();
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MetricKind {
     Cpu,
     Mem,
@@ -143,7 +144,7 @@ impl MetricKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ChartRange {
     M30,
     H1,
@@ -184,10 +185,16 @@ impl ChartRange {
     fn index(self) -> usize {
         Self::ALL.iter().position(|range| *range == self).unwrap_or(1)
     }
+
+    /// Target spacing for a Prometheus range query: about sixty points across
+    /// the selected interval, so a 12h chart is not denser than a 30m one.
+    fn step_seconds(self) -> u64 {
+        (self.seconds() / 60).max(15)
+    }
 }
 
 type ExpandHandler = std::rc::Rc<dyn Fn(MetricKind, &mut Window, &mut App)>;
-type RangeHandler = std::rc::Rc<dyn Fn(ChartRange, &mut App)>;
+type RangeHandler = std::rc::Rc<dyn Fn(MetricKind, ChartRange, &mut App)>;
 
 struct ChartOverlay<'a> {
     label: &'a str,
@@ -220,7 +227,13 @@ pub struct DetailView {
     pending_action: Option<PendingAction>,
     /// Which metric history charts are expanded. More than one may be open.
     expanded_metrics: [bool; 4],
-    chart_range: ChartRange,
+    /// Each metric keeps its own selected range: changing CPU to 12h must not
+    /// move Memory, Net In or Net Out.
+    chart_ranges: [ChartRange; 4],
+    /// Prometheus history fetched for `(metric slot, range)`. Absence falls
+    /// back to the live in-memory samples.
+    prom_chart_points: HashMap<(usize, ChartRange), Vec<(u64, f32)>>,
+    prom_chart_loading: HashSet<(usize, ChartRange)>,
     chart_ticker_running: bool,
     editing: bool,
     edit_state: Option<Entity<EditorState>>,
@@ -228,6 +241,9 @@ pub struct DetailView {
     applying: bool,
     /// Secret values stay masked until the operator asks for them.
     secret_revealed: bool,
+    /// Shared by every selectable text run in the drawer, so a drag can span
+    /// labels and values and Ctrl+C copies the selected slice.
+    text_selection: TextSelectionHandle,
     scroll: ScrollHandle,
     events_scroll: ScrollHandle,
     yaml_scroll: UniformListScrollHandle,
@@ -276,14 +292,23 @@ impl DetailView {
             tab: 0,
             confirm_delete: false,
             pending_action: None,
-            expanded_metrics: [false; 4],
-            chart_range: ChartRange::H1,
+            // Debug hook: open the CPU chart for screenshots without a click.
+            expanded_metrics: [
+                std::env::var("CAIRN_METRICS").is_ok_and(|value| value == "cpu"),
+                false,
+                false,
+                false,
+            ],
+            chart_ranges: [ChartRange::H1; 4],
+            prom_chart_points: HashMap::new(),
+            prom_chart_loading: HashSet::new(),
             chart_ticker_running: false,
             editing: false,
             edit_state: None,
             edit_error: None,
             applying: false,
             secret_revealed: false,
+            text_selection: TextSelectionHandle::new("", _cx),
             scroll: ScrollHandle::new(),
             events_scroll: ScrollHandle::new(),
             yaml_scroll: UniformListScrollHandle::new(),
@@ -611,6 +636,7 @@ pub fn panel(entity: Entity<DetailView>, cx: &App) -> impl IntoElement {
 impl Render for DetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let p = palette(cx);
+        let _selection = begin_text_selection(self.text_selection.clone());
         let Some((resource, cluster)) = self.resource(cx) else {
             return div()
                 .flex()
@@ -650,7 +676,14 @@ impl Render for DetailView {
                             .min_w_0()
                             .text_size(px(12.5))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(resource.name.clone()),
+                            .child(selectable_text(
+                                "detail-name",
+                                resource.name.clone(),
+                                12.5,
+                                p.text,
+                                false,
+                                gpui_kit::FontWeight::SEMIBOLD,
+                            )),
                     )
                     .child(copy_button(
                         format!("copy-resource-name-{}", resource.uid),
@@ -675,7 +708,14 @@ impl Render for DetailView {
                         div()
                             .text_size(px(11.0))
                             .text_color(p.text_muted)
-                            .child(format!("{} · {}", resource.kind, status)),
+                            .child(selectable_text(
+                                "detail-kind",
+                                format!("{} · {}", resource.kind, status),
+                                11.0,
+                                p.text_muted,
+                                false,
+                                gpui_kit::FontWeight::NORMAL,
+                            )),
                     )
                     .when_some(namespace.clone(), |el, ns| el.child(badge(ns, p.cyan, None)))
                     .child(div().flex_1())
@@ -684,7 +724,14 @@ impl Render for DetailView {
                             .text_size(px(10.0))
                             .font_family(FONT_MONO)
                             .text_color(p.text_faint)
-                            .child(format!("{} old", resource.age())),
+                            .child(selectable_text(
+                                "detail-age",
+                                format!("{} old", resource.age()),
+                                10.0,
+                                p.text_faint,
+                                true,
+                                gpui_kit::FontWeight::NORMAL,
+                            )),
                     ),
             )
             .child(self.actions(&resource, &cluster, cx));
@@ -702,7 +749,12 @@ impl Render for DetailView {
                         .flex_col()
                         .flex_1()
                         .min_h_0()
-                        .child(yaml_view(cx, &resource.yaml(), self.yaml_scroll.clone()))
+                        .child(yaml_view(
+                            cx,
+                            &resource.yaml(),
+                            self.yaml_scroll.clone(),
+                            Some(self.text_selection.clone()),
+                        ))
                         .into_any_element()
                 }
             }
@@ -736,17 +788,79 @@ impl DetailView {
     fn toggle_metric_chart(&mut self, kind: MetricKind, cx: &mut gpui_kit::Context<Self>) {
         let slot = &mut self.expanded_metrics[kind.index()];
         *slot = !*slot;
+        let opened = *slot;
         if self.expanded_metrics.iter().any(|open| *open) {
             self.ensure_chart_ticker(cx);
+        }
+        if opened {
+            let range = self.chart_ranges[kind.index()];
+            self.request_chart_history(kind, range, cx);
         }
         cx.notify();
     }
 
-    fn set_chart_range(&mut self, range: ChartRange, cx: &mut gpui_kit::Context<Self>) {
-        if self.chart_range != range {
-            self.chart_range = range;
+    fn set_chart_range(&mut self, kind: MetricKind, range: ChartRange, cx: &mut gpui_kit::Context<Self>) {
+        if self.chart_ranges[kind.index()] != range {
+            self.chart_ranges[kind.index()] = range;
+            self.request_chart_history(kind, range, cx);
             cx.notify();
         }
+    }
+
+    /// Query Prometheus for this one chart's new interval. The result is cached
+    /// by metric and range; without a Prometheus client the drawer keeps using
+    /// its live in-memory samples unchanged.
+    fn request_chart_history(
+        &mut self,
+        kind: MetricKind,
+        range: ChartRange,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let key = (kind.index(), range);
+        if self.prom_chart_points.contains_key(&key) || self.prom_chart_loading.contains(&key) {
+            return;
+        }
+        let Some((resource, cluster)) = self.resource(cx) else {
+            return;
+        };
+        if resource.kind != "Pod" {
+            return;
+        }
+        let Some(namespace) = resource.namespace.clone() else {
+            return;
+        };
+        let Some(prometheus) = cluster.prometheus_client() else {
+            return;
+        };
+        let pod = resource.name.clone();
+        let end = now_secs().max(0) as u64;
+        let start = end.saturating_sub(range.seconds());
+        let step = range.step_seconds();
+        self.prom_chart_loading.insert(key);
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { prometheus.pod_history(&namespace, &pod, start, end, step) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.prom_chart_loading.remove(&key);
+                if let Ok(history) = result {
+                    this.prom_chart_points
+                        .insert(key, pod_history_points(kind, &history));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn chart_points(&self, kind: MetricKind, live: &[MetricHistoryPoint]) -> Vec<(u64, f32)> {
+        let key = (kind.index(), self.chart_ranges[kind.index()]);
+        if let Some(points) = self.prom_chart_points.get(&key) {
+            return points.clone();
+        }
+        metric_points(live, kind)
     }
 
     fn ensure_chart_ticker(&mut self, cx: &mut gpui_kit::Context<Self>) {
@@ -1470,10 +1584,10 @@ impl DetailView {
             .and_then(|workbench| workbench.read(cx).cluster())
             .map(|cluster| cluster.metric_history(&self.uid))
             .unwrap_or_default();
-        let cpu_points = metric_points(&history, MetricKind::Cpu);
-        let mem_points = metric_points(&history, MetricKind::Mem);
-        let rx_points = metric_points(&history, MetricKind::Rx);
-        let tx_points = metric_points(&history, MetricKind::Tx);
+        let cpu_points = self.chart_points(MetricKind::Cpu, &history);
+        let mem_points = self.chart_points(MetricKind::Mem, &history);
+        let rx_points = self.chart_points(MetricKind::Rx, &history);
+        let tx_points = self.chart_points(MetricKind::Tx, &history);
         let (on_expand, on_range) = chart_handlers(cx);
         let cpu_overlays: Vec<ChartOverlay> = [
             ("requests", p.orange, request_cpu),
@@ -1499,7 +1613,7 @@ impl DetailView {
             ceiling: limit_cpu.max(request_cpu),
             overlays: &cpu_overlays,
             expanded: self.expanded_metrics[MetricKind::Cpu.index()],
-            range: self.chart_range,
+            range: self.chart_ranges[MetricKind::Cpu.index()],
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
@@ -1510,7 +1624,7 @@ impl DetailView {
             ceiling: limit_mem.max(request_mem),
             overlays: &mem_overlays,
             expanded: self.expanded_metrics[MetricKind::Mem.index()],
-            range: self.chart_range,
+            range: self.chart_ranges[MetricKind::Mem.index()],
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
@@ -1521,7 +1635,7 @@ impl DetailView {
             ceiling: 0,
             overlays: &no_overlays,
             expanded: self.expanded_metrics[MetricKind::Rx.index()],
-            range: self.chart_range,
+            range: self.chart_ranges[MetricKind::Rx.index()],
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
@@ -1532,7 +1646,7 @@ impl DetailView {
             ceiling: 0,
             overlays: &no_overlays,
             expanded: self.expanded_metrics[MetricKind::Tx.index()],
-            range: self.chart_range,
+            range: self.chart_ranges[MetricKind::Tx.index()],
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
@@ -1939,10 +2053,10 @@ impl DetailView {
             .and_then(|workbench| workbench.read(cx).cluster())
             .map(|cluster| cluster.metric_history(&self.uid))
             .unwrap_or_default();
-        let cpu_points = metric_points(&history, MetricKind::Cpu);
-        let mem_points = metric_points(&history, MetricKind::Mem);
-        let rx_points = metric_points(&history, MetricKind::Rx);
-        let tx_points = metric_points(&history, MetricKind::Tx);
+        let cpu_points = self.chart_points(MetricKind::Cpu, &history);
+        let mem_points = self.chart_points(MetricKind::Mem, &history);
+        let rx_points = self.chart_points(MetricKind::Rx, &history);
+        let tx_points = self.chart_points(MetricKind::Tx, &history);
         let (on_expand, on_range) = chart_handlers(cx);
         let cpu_overlays: Vec<ChartOverlay> = [
             ("requests", p.orange, total_request_cpu),
@@ -1970,7 +2084,7 @@ impl DetailView {
             ceiling: capacity_cpu,
             overlays: &cpu_overlays,
             expanded: self.expanded_metrics[MetricKind::Cpu.index()],
-            range: self.chart_range,
+            range: self.chart_ranges[MetricKind::Cpu.index()],
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
@@ -1981,7 +2095,7 @@ impl DetailView {
             ceiling: capacity_mem,
             overlays: &mem_overlays,
             expanded: self.expanded_metrics[MetricKind::Mem.index()],
-            range: self.chart_range,
+            range: self.chart_ranges[MetricKind::Mem.index()],
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
@@ -1992,7 +2106,7 @@ impl DetailView {
             ceiling: 0,
             overlays: &no_overlays,
             expanded: self.expanded_metrics[MetricKind::Rx.index()],
-            range: self.chart_range,
+            range: self.chart_ranges[MetricKind::Rx.index()],
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
@@ -2003,7 +2117,7 @@ impl DetailView {
             ceiling: 0,
             overlays: &no_overlays,
             expanded: self.expanded_metrics[MetricKind::Tx.index()],
-            range: self.chart_range,
+            range: self.chart_ranges[MetricKind::Tx.index()],
             on_expand: on_expand.clone(),
             on_range: on_range.clone(),
         };
@@ -3435,7 +3549,14 @@ fn node_metric_line(
                         .w(px(32.0))
                         .text_size(px(8.5))
                         .text_color(p.text_faint)
-                        .child(label.to_string()),
+                        .child(selectable_text(
+                            "metric-label",
+                            label,
+                            8.5,
+                            p.text_faint,
+                            false,
+                            gpui_kit::FontWeight::NORMAL,
+                        )),
                 )
                 .child(
                     div()
@@ -3443,7 +3564,14 @@ fn node_metric_line(
                         .font_family(FONT_MONO)
                         .text_size(px(10.0))
                         .text_color(color)
-                        .child(format(usage)),
+                        .child(selectable_text(
+                            "metric-value",
+                            format(usage),
+                            10.0,
+                            color,
+                            true,
+                            gpui_kit::FontWeight::NORMAL,
+                        )),
                 )
                 .child(
                     div()
@@ -3968,7 +4096,14 @@ fn metric_line(
                         .w(px(28.0))
                         .text_size(px(8.5))
                         .text_color(p.text_faint)
-                        .child(label.to_string()),
+                        .child(selectable_text(
+                            "metric-label",
+                            label,
+                            8.5,
+                            p.text_faint,
+                            false,
+                            gpui_kit::FontWeight::NORMAL,
+                        )),
                 )
                 .child(
                     div()
@@ -3976,11 +4111,17 @@ fn metric_line(
                         .font_family(FONT_MONO)
                         .text_size(px(10.0))
                         .text_color(color)
-                        .child(format(usage)),
+                        .child(selectable_text(
+                            "metric-value",
+                            format(usage),
+                            10.0,
+                            color,
+                            true,
+                            gpui_kit::FontWeight::NORMAL,
+                        )),
                 )
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
                         .max_w(px(76.0))
                         .truncate()
@@ -3988,6 +4129,7 @@ fn metric_line(
                         .text_color(p.text_faint)
                         .child(detail),
                 )
+                .child(div().flex_1())
                 .child(mini_sparkline(series, color, p))
                 .when_some(expand_button, |el, button| el.child(button)),
         )
@@ -4061,7 +4203,14 @@ fn network_card(
                             .w(px(28.0))
                             .text_size(px(8.5))
                             .text_color(p.text_faint)
-                            .child(label),
+                            .child(selectable_text(
+                                "net-label",
+                                label,
+                                8.5,
+                                p.text_faint,
+                                false,
+                                gpui_kit::FontWeight::NORMAL,
+                            )),
                     )
                     .child(
                         div()
@@ -4069,7 +4218,14 @@ fn network_card(
                             .font_family(FONT_MONO)
                             .text_size(px(10.0))
                             .text_color(if value.is_some() { color } else { p.text_faint })
-                            .child(value.map(format_rate).unwrap_or_else(|| "—".into())),
+                            .child(selectable_text(
+                                "net-value",
+                                value.map(format_rate).unwrap_or_else(|| "—".into()),
+                                10.0,
+                                if value.is_some() { color } else { p.text_faint },
+                                true,
+                                gpui_kit::FontWeight::NORMAL,
+                            )),
                     )
                     .child(div().flex_1())
                     .child(mini_sparkline(series, color, p))
@@ -4123,10 +4279,26 @@ fn chart_handlers(
         let _ = expand.update(cx, |this, cx| this.toggle_metric_chart(kind, cx));
     });
     let range = cx.entity().downgrade();
-    let on_range: RangeHandler = std::rc::Rc::new(move |next, cx| {
-        let _ = range.update(cx, |this, cx| this.set_chart_range(next, cx));
+    let on_range: RangeHandler = std::rc::Rc::new(move |kind, next, cx| {
+        let _ = range.update(cx, |this, cx| this.set_chart_range(kind, next, cx));
     });
     (on_expand, on_range)
+}
+
+fn pod_history_points(
+    kind: MetricKind,
+    history: &cairn_kube::prometheus::PodHistory,
+) -> Vec<(u64, f32)> {
+    let series = match kind {
+        MetricKind::Cpu => &history.cpu,
+        MetricKind::Mem => &history.memory,
+        MetricKind::Rx => &history.rx,
+        MetricKind::Tx => &history.tx,
+    };
+    series
+        .iter()
+        .map(|(at, value)| (*at, *value as f32))
+        .collect()
 }
 
 fn metric_points(history: &[MetricHistoryPoint], kind: MetricKind) -> Vec<(u64, f32)> {
@@ -4134,6 +4306,17 @@ fn metric_points(history: &[MetricHistoryPoint], kind: MetricKind) -> Vec<(u64, 
         .iter()
         .filter_map(|point| kind.value(point).map(|value| (point.at, value)))
         .collect()
+}
+
+fn dash_glyph(color: gpui_kit::Rgba) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(1.5))
+        .child(div().w(px(3.0)).h(px(1.5)).bg(color))
+        .child(div().w(px(3.0)).h(px(1.5)).bg(color))
+        .child(div().w(px(3.0)).h(px(1.5)).bg(color))
+        .into_any_element()
 }
 
 fn chart_glyph(color: gpui_kit::Rgba) -> AnyElement {
@@ -4227,7 +4410,7 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
                 .flex()
                 .items_center()
                 .gap(px(3.0))
-                .child(dot(overlay.color, 5.0))
+                .child(dash_glyph(overlay.color))
                 .child(
                     div()
                         .text_size(px(8.0))
@@ -4242,6 +4425,7 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
         })
         .collect();
     let on_range = chart.on_range.clone();
+    let kind = chart.kind;
     let chips: Vec<AnyElement> = ChartRange::ALL
         .iter()
         .map(|range| {
@@ -4258,12 +4442,11 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
                 .text_color(if active { p.text } else { p.text_faint })
                 .bg(if active { p.accent_soft } else { p.elevated })
                 .hover(|el| el.bg(p.hover))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| on_range(range, cx))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| on_range(kind, range, cx))
                 .child(range.label())
                 .into_any_element()
         })
         .collect();
-    let kind = chart.kind;
     let body = if points.is_empty() {
         div()
             .flex()
@@ -4275,42 +4458,31 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
             .child("No samples in this range yet")
             .into_any_element()
     } else {
-        let mut plot = div().relative().h(px(130.0)).w_full().child(
-            LineChart::new(points.clone())
-                .id(chart.id.clone())
-                .x(|point| point.0.clone())
-                .y(|point| point.1)
-                .stroke(kind_color(kind, p))
-                .y_domain(0.0, ceiling)
-                .y_axis(true)
-                .y_tick_count(3)
-                .y_tick_format(move |value| kind.format(value))
-                .tooltip_value(move |_, value| kind.format(value).into())
-                .name(kind.label())
-                .tick_margin(4)
-                .appear(false),
-        );
-        for (index, overlay) in chart.overlays.iter().enumerate() {
-            let values: Vec<(String, f32)> = points
-                .iter()
-                .map(|(label, _)| (label.clone(), overlay.value as f32))
-                .collect();
-            let color = overlay.color;
-            plot = plot.child(div().absolute().inset_0().child(
-                LineChart::new(values)
-                    .id(SharedString::from(format!("{}-overlay-{index}", chart.id)))
-                    .x(|point| point.0.clone())
-                    .y(|point| point.1)
-                    .stroke(color)
-                    .y_domain(0.0, ceiling)
-                    .y_axis(false)
-                    .x_axis(false)
-                    .grid(false)
-                    .interactive(false)
-                    .appear(false),
-            ));
+        // Request, limit and capacity are constant thresholds. Reference lines
+        // are dashed by the chart primitive, so they read apart from the solid
+        // measured series instead of looking like another time series.
+        let mut series = LineChart::new(points.clone())
+            .id(chart.id.clone())
+            .x(|point| point.0.clone())
+            .y(|point| point.1)
+            .stroke(kind_color(kind, p))
+            .y_domain(0.0, ceiling)
+            .y_axis(true)
+            .y_tick_count(3)
+            .y_tick_format(move |value| kind.format(value))
+            .tooltip_value(move |_, value| kind.format(value).into())
+            .name(kind.label())
+            .tick_margin(4)
+            .appear(false);
+        for overlay in chart.overlays {
+            series = series.reference_line(overlay.value as f32);
         }
-        plot.into_any_element()
+        div()
+            .relative()
+            .h(px(130.0))
+            .w_full()
+            .child(series)
+            .into_any_element()
     };
     div()
         .flex()

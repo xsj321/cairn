@@ -3,7 +3,11 @@
 //! Both render through `uniform_list`, so a 20 000-line manifest or a busy log
 //! stream costs the same as a short one.
 
-use gpui_kit::{App, Rgba, SharedString, UniformListScrollHandle, div, prelude::*, px, uniform_list};
+use gpui_kit::base::{SelectableText, TextSelectionHandle};
+use gpui_kit::{
+    App, FontWeight, Rgba, SharedString, TextStyleRefinement, UniformListScrollHandle, div,
+    prelude::*, px, uniform_list,
+};
 
 use crate::theme::{FONT_MONO, palette};
 
@@ -16,6 +20,7 @@ pub fn yaml_view(
     cx: &App,
     text: &str,
     scroll: UniformListScrollHandle,
+    selection: Option<TextSelectionHandle>,
 ) -> impl IntoElement {
     let lines: Vec<Vec<(String, Rgba, bool)>> = text
         .lines()
@@ -26,7 +31,7 @@ pub fn yaml_view(
                 .collect()
         })
         .collect();
-    code_body(cx, "yaml", lines, scroll, true)
+    code_body(cx, "yaml", lines, scroll, true, selection)
 }
 
 pub fn code_body(
@@ -35,11 +40,13 @@ pub fn code_body(
     lines: Vec<Vec<(String, Rgba, bool)>>,
     scroll: UniformListScrollHandle,
     gutter: bool,
+    selection: Option<TextSelectionHandle>,
 ) -> impl IntoElement {
     let p = palette(cx);
     let count = lines.len();
     let lines = std::sync::Arc::new(lines);
     let gutter = gutter;
+    let selection = selection.map(std::sync::Arc::new);
     div()
         .flex()
         .flex_col()
@@ -80,16 +87,45 @@ pub fn code_body(
                                     .pl(px(6.0))
                                     .text_size(px(12.0))
                                     .font_family(FONT_MONO)
-                                    .children(spans.iter().map(|(text, color, highlight)| {
-                                        div()
-                                            .flex_shrink_0()
-                                            .when(*highlight, |el| {
-                                                el.bg(p.warning.opacity(0.22))
-                                                    .text_color(p.warning)
-                                            })
-                                            .when(!*highlight, |el| el.text_color(*color))
-                                            .child(SharedString::from(text.clone()))
-                                    })),
+                                    .children(spans.iter().enumerate().map(
+                                        |(span_index, (text, color, highlight))| {
+                                            let color = if *highlight { p.warning } else { *color };
+                                            let run = if let Some(handle) = &selection {
+                                                let order = (index as u64 + 1) * 1024
+                                                    + span_index as u64;
+                                                Some(
+                                                    SelectableText::with_handle(
+                                                        format!("{id}-{index}-{span_index}"),
+                                                        (**handle).clone(),
+                                                        text.clone(),
+                                                    )
+                                                    .document_order(order)
+                                                    .text_style(TextStyleRefinement {
+                                                        color: Some(color.into()),
+                                                        font_family: Some(FONT_MONO.into()),
+                                                        font_size: Some(px(12.0).into()),
+                                                        font_weight: Some(FontWeight::NORMAL),
+                                                        ..Default::default()
+                                                    })
+                                                    .selection_color(p.accent.opacity(0.35).into())
+                                                    .into_any_element(),
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            div()
+                                                .flex_shrink_0()
+                                                .when(*highlight, |el| el.bg(p.warning.opacity(0.22)))
+                                                .child(
+                                                    run.unwrap_or_else(|| {
+                                                        div()
+                                                            .text_color(color)
+                                                            .child(SharedString::from(text.clone()))
+                                                            .into_any_element()
+                                                    }),
+                                                )
+                                        },
+                                    )),
                             ),
                     );
                 }
@@ -232,7 +268,7 @@ pub fn log_view(
             spans
         })
         .collect();
-    code_body(cx, id, rows, scroll, false)
+    code_body(cx, id, rows, scroll, false, None)
 }
 
 /// Split one span around case-insensitive matches, marking the matched pieces

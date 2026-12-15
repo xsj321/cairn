@@ -118,6 +118,9 @@ pub struct HandleInner {
     status_rev: AtomicU64,
     /// Present for live clusters: the actions that write need a real endpoint.
     client: Mutex<Option<Arc<crate::client::KubeClient>>>,
+    /// Present while a Prometheus provider owns metrics: history queries for
+    /// the drawer go to the same endpoint instead of inventing old samples.
+    prometheus: Mutex<Option<Arc<crate::prometheus::PrometheusClient>>>,
     history: Mutex<MetricsHistory>,
     metric_history: Mutex<HashMap<String, VecDeque<MetricHistoryPoint>>>,
     /// Which provider is answering, and whether it answered last round.
@@ -161,6 +164,7 @@ impl ClusterHandle {
             sync_modes: Mutex::new(HashMap::new()),
             status_rev: AtomicU64::new(0),
             client: Mutex::new(None),
+            prometheus: Mutex::new(None),
             history: Mutex::new(MetricsHistory::default()),
             metric_history: Mutex::new(HashMap::new()),
             metrics: Mutex::new(crate::metrics::ProviderState::default()),
@@ -198,6 +202,14 @@ impl ClusterHandle {
 
     pub fn client(&self) -> Option<Arc<crate::client::KubeClient>> {
         self.0.client.lock().clone()
+    }
+
+    pub fn set_prometheus_client(&self, client: Option<Arc<crate::prometheus::PrometheusClient>>) {
+        *self.0.prometheus.lock() = client;
+    }
+
+    pub fn prometheus_client(&self) -> Option<Arc<crate::prometheus::PrometheusClient>> {
+        self.0.prometheus.lock().clone()
     }
 
     /// Record a usage sample for the sparklines.
@@ -377,6 +389,7 @@ impl ClusterHandle {
             return;
         }
         self.0.external_metrics.store(false, Ordering::SeqCst);
+        self.0.prometheus.lock().take();
         let mut state = self.0.metrics.lock();
         state.provider = None;
         state.available = false;

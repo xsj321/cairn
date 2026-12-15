@@ -37,6 +37,7 @@ pub const RX_QUERY: &str =
 pub const TX_QUERY: &str =
     r#"sum by (namespace, pod) (rate(container_network_transmit_bytes_total{interface!="lo"}[1m]))"#;
 
+#[derive(Clone)]
 pub struct PrometheusClient {
     base: String,
     token: Option<String>,
@@ -106,6 +107,63 @@ impl PrometheusClient {
         let rx = self.query(RX_QUERY)?;
         let tx = self.query(TX_QUERY)?;
         Ok(merge_by_pod_net(&cpu, &memory, &rx, &tx))
+    }
+
+    /// Range query over the last `end - start` seconds, for one pod's CPU,
+    /// memory and network series. Each series is sampled at `step`.
+    pub fn pod_history(
+        &self,
+        namespace: &str,
+        pod: &str,
+        start: u64,
+        end: u64,
+        step: u64,
+    ) -> Result<PodHistory, String> {
+        let cpu = self.query_range(&cpu_history_query(namespace, pod), start, end, step)?;
+        let memory = self.query_range(&memory_history_query(namespace, pod), start, end, step)?;
+        let rx = self.query_range(&rx_history_query(namespace, pod), start, end, step)?;
+        let tx = self.query_range(&tx_history_query(namespace, pod), start, end, step)?;
+        Ok(PodHistory {
+            cpu: cpu
+                .into_iter()
+                .map(|(at, cores)| (at, (cores * 1000.0).round() as i64))
+                .collect(),
+            memory: memory
+                .into_iter()
+                .map(|(at, bytes)| (at, (bytes / (1024.0 * 1024.0)).round() as i64))
+                .collect(),
+            rx: rx.into_iter().map(|(at, bps)| (at, bps.round() as i64)).collect(),
+            tx: tx.into_iter().map(|(at, bps)| (at, bps.round() as i64)).collect(),
+        })
+    }
+
+    fn query_range(
+        &self,
+        expression: &str,
+        start: u64,
+        end: u64,
+        step: u64,
+    ) -> Result<Vec<(u64, f64)>, String> {
+        let url = format!("{}/api/v1/query_range", self.base);
+        let mut request = self
+            .agent
+            .get(&url)
+            .query("query", expression)
+            .query("start", &start.to_string())
+            .query("end", &end.to_string())
+            .query("step", &step.to_string());
+        if let Some(token) = &self.token {
+            request = request.set("Authorization", &format!("Bearer {token}"));
+        }
+        let response = request
+            .call()
+            .map_err(|error| format!("Prometheus range query failed: {error}"))?;
+        let text = response
+            .into_string()
+            .map_err(|error| format!("Prometheus answered unreadably: {error}"))?;
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("Prometheus answered with invalid JSON: {error}"))?;
+        parse_matrix(&body)
     }
 
     fn query(&self, expression: &str) -> Result<Vec<VectorPoint>, String> {
@@ -384,6 +442,89 @@ fn free_local_port() -> Result<u16, String> {
         .map_err(|error| format!("cannot read the reserved port: {error}"))?;
     drop(listener);
     Ok(port)
+}
+
+/// Four pod series from one range query round.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PodHistory {
+    pub cpu: Vec<(u64, i64)>,
+    pub memory: Vec<(u64, i64)>,
+    pub rx: Vec<(u64, i64)>,
+    pub tx: Vec<(u64, i64)>,
+}
+
+fn escape_label(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn cpu_history_query(namespace: &str, pod: &str) -> String {
+    let ns = escape_label(namespace);
+    let pod = escape_label(pod);
+    format!(
+        r#"sum(rate(container_cpu_usage_seconds_total{{namespace="{ns}",pod="{pod}",container!="",container!="POD"}}[1m]))"#
+    )
+}
+
+fn memory_history_query(namespace: &str, pod: &str) -> String {
+    let ns = escape_label(namespace);
+    let pod = escape_label(pod);
+    format!(
+        r#"sum(container_memory_working_set_bytes{{namespace="{ns}",pod="{pod}",container!="",container!="POD"}})"#
+    )
+}
+
+fn rx_history_query(namespace: &str, pod: &str) -> String {
+    let ns = escape_label(namespace);
+    let pod = escape_label(pod);
+    format!(
+        r#"sum(rate(container_network_receive_bytes_total{{namespace="{ns}",pod="{pod}",interface!="lo"}}[1m]))"#
+    )
+}
+
+fn tx_history_query(namespace: &str, pod: &str) -> String {
+    let ns = escape_label(namespace);
+    let pod = escape_label(pod);
+    format!(
+        r#"sum(rate(container_network_transmit_bytes_total{{namespace="{ns}",pod="{pod}",interface!="lo"}}[1m]))"#
+    )
+}
+
+/// `{"status":"success","data":{"resultType":"matrix","result":[…]}}`
+pub fn parse_matrix(body: &Value) -> Result<Vec<(u64, f64)>, String> {
+    if body.get("status").and_then(|s| s.as_str()) != Some("success") {
+        let message = body
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("range query rejected");
+        return Err(format!("Prometheus: {message}"));
+    }
+    let result = body
+        .get("data")
+        .and_then(|data| data.get("result"))
+        .and_then(|result| result.as_array())
+        .ok_or_else(|| "Prometheus: response has no data.result".to_string())?;
+    let Some(series) = result.first() else {
+        return Ok(Vec::new());
+    };
+    let Some(values) = series.get("values").and_then(|values| values.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut points = Vec::with_capacity(values.len());
+    for entry in values {
+        let Some(pair) = entry.as_array() else { continue };
+        let at = pair
+            .first()
+            .and_then(|value| value.as_f64().or_else(|| value.as_str()?.parse().ok()))
+            .unwrap_or(0.0);
+        let value = pair
+            .get(1)
+            .and_then(|value| value.as_str())
+            .and_then(|value| value.parse::<f64>().ok());
+        if let Some(value) = value {
+            points.push((at.max(0.0) as u64, value));
+        }
+    }
+    Ok(points)
 }
 
 /// `{"status":"success","data":{"resultType":"vector","result":[…]}}`
@@ -684,4 +825,25 @@ mod tests {
         assert_eq!(nodes[0].rx_bps, Some(1_500));
         assert_eq!(nodes[0].tx_bps, Some(500));
     }
+    #[test]
+    fn a_range_matrix_becomes_timestamped_points() {
+        let body = json!({
+            "status": "success",
+            "data": {"resultType": "matrix", "result": [{
+                "metric": {},
+                "values": [[1700000000, "0.25"], [1700000030, "0.5"]]
+            }]}
+        });
+        let points = parse_matrix(&body).unwrap();
+        assert_eq!(points, vec![(1_700_000_000, 0.25), (1_700_000_030, 0.5)]);
+    }
+
+    #[test]
+    fn history_queries_filter_one_pod_and_escape_labels() {
+        let query = cpu_history_query(r#"team"a"#, "api-0");
+        assert!(query.contains(r#"namespace="team\"a""#));
+        assert!(query.contains(r#"pod="api-0""#));
+        assert!(query.contains("[1m]"));
+    }
+
 }

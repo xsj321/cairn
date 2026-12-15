@@ -1,12 +1,73 @@
 //! Small presentation pieces shared by every screen.
 
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use gpui_kit::{App, ClipboardItem, IntoElement, MouseDownEvent, MouseButton, Rgba, SharedString, Window, div, prelude::*, px, svg};
+use gpui_kit::base::{SelectableText, TextSelectionHandle};
+use gpui_kit::{AnyElement, App, ClipboardItem, FontWeight, IntoElement, MouseDownEvent, MouseButton, Rgba, SharedString, TextStyleRefinement, Window, div, prelude::*, px, svg};
 use gpui_kit::assets::{IconName, IconNamed};
 
 use crate::theme::{FONT_MONO, FONT_UI, RADIUS};
+
+thread_local! {
+    static ACTIVE_SELECTION: RefCell<Option<(TextSelectionHandle, u64)>> = const { RefCell::new(None) };
+}
+
+/// Installs a window-scoped text selection handle for the duration of a render.
+/// Components rendered under this guard become selectable text runs sharing one
+/// document order, so a drag can cross labels and Ctrl+C copies the selection.
+pub struct TextSelectionScope {
+    previous: Option<(TextSelectionHandle, u64)>,
+}
+
+impl Drop for TextSelectionScope {
+    fn drop(&mut self) {
+        ACTIVE_SELECTION.with(|cell| {
+            *cell.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+pub fn begin_text_selection(handle: TextSelectionHandle) -> TextSelectionScope {
+    let previous = ACTIVE_SELECTION.with(|cell| cell.borrow_mut().replace((handle, 0)));
+    TextSelectionScope { previous }
+}
+
+/// Render a text run. Inside a [`TextSelectionScope`] it joins the drawer's
+/// selection document; outside one it keeps the plain div text used everywhere
+/// else, so other screens are unchanged.
+pub fn selectable_text(
+    prefix: &str,
+    text: impl Into<SharedString>,
+    size: f32,
+    color: Rgba,
+    mono: bool,
+    weight: FontWeight,
+) -> AnyElement {
+    let text: SharedString = text.into();
+    let styled = ACTIVE_SELECTION.with(|cell| {
+        let mut active = cell.borrow_mut();
+        let (handle, order) = active.as_mut()?;
+        let index = *order;
+        *order += 1;
+        let style = TextStyleRefinement {
+            color: Some(color.into()),
+            font_family: Some(if mono { FONT_MONO } else { FONT_UI }.into()),
+            font_size: Some(px(size).into()),
+            font_weight: Some(weight),
+            ..Default::default()
+        };
+        Some(
+            SelectableText::with_handle(format!("{prefix}-{index}"), handle.clone(), text.clone())
+                .document_order(index + 1)
+                .text_style(style)
+                .selection_color(color.opacity(0.35).into())
+                .into_any_element(),
+        )
+    });
+    styled.unwrap_or_else(|| div().child(text).into_any_element())
+}
 
 /// A Lucide icon at a fixed size and colour.
 pub fn icon(name: IconName, size: f32, color: Rgba) -> impl IntoElement {
@@ -55,7 +116,14 @@ pub fn badge(text: impl Into<SharedString>, color: Rgba, bg: Option<Rgba>) -> im
         .font_family(FONT_UI)
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(color)
-        .child(text.into())
+        .child(selectable_text(
+            "badge",
+            text,
+            10.5,
+            color,
+            false,
+            FontWeight::MEDIUM,
+        ))
 }
 
 /// A status dot: the smallest unit of cluster health.
@@ -154,7 +222,14 @@ pub fn kv(key: impl Into<SharedString>, value: impl Into<SharedString>) -> impl 
                 .flex_shrink_0()
                 .text_size(px(11.5))
                 .text_color(gpui_kit::rgb(0x93a1b1))
-                .child(key),
+                .child(selectable_text(
+                    "kv-key",
+                    key.clone(),
+                    11.5,
+                    gpui_kit::rgb(0x93a1b1),
+                    false,
+                    FontWeight::NORMAL,
+                )),
         )
         .child(
             div()
@@ -170,7 +245,14 @@ pub fn kv(key: impl Into<SharedString>, value: impl Into<SharedString>) -> impl 
                         .truncate()
                         .text_size(px(12.0))
                         .text_color(gpui_kit::rgb(0xe6edf3))
-                        .child(value.clone()),
+                        .child(selectable_text(
+                            "kv-value",
+                            value.clone(),
+                            12.0,
+                            gpui_kit::rgb(0xe6edf3),
+                            false,
+                            FontWeight::NORMAL,
+                        )),
                 )
                 .child(copy_affordance(id, value, gpui_kit::rgb(0x5b6775))),
         )
@@ -192,7 +274,14 @@ pub fn kv_mono(key: impl Into<SharedString>, value: impl Into<SharedString>) -> 
                 .flex_shrink_0()
                 .text_size(px(11.5))
                 .text_color(gpui_kit::rgb(0x93a1b1))
-                .child(key),
+                .child(selectable_text(
+                    "kv-key",
+                    key.clone(),
+                    11.5,
+                    gpui_kit::rgb(0x93a1b1),
+                    false,
+                    FontWeight::NORMAL,
+                )),
         )
         .child(
             div()
@@ -209,7 +298,14 @@ pub fn kv_mono(key: impl Into<SharedString>, value: impl Into<SharedString>) -> 
                         .font_family(FONT_MONO)
                         .text_size(px(11.5))
                         .text_color(gpui_kit::rgb(0xdbe4ee))
-                        .child(value.clone()),
+                        .child(selectable_text(
+                            "kv-mono",
+                            value.clone(),
+                            11.5,
+                            gpui_kit::rgb(0xdbe4ee),
+                            true,
+                            FontWeight::NORMAL,
+                        )),
                 )
                 .child(copy_affordance(id, value, gpui_kit::rgb(0x5b6775))),
         )
@@ -228,7 +324,14 @@ pub fn section_title(title: impl Into<SharedString>) -> impl IntoElement {
         .text_size(px(10.5))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(gpui_kit::rgb(0x8b98a9))
-        .child(title.into())
+        .child(selectable_text(
+            "section",
+            title,
+            10.5,
+            gpui_kit::rgb(0x8b98a9),
+            false,
+            FontWeight::SEMIBOLD,
+        ))
 }
 
 pub fn divider() -> impl IntoElement {
@@ -254,7 +357,14 @@ pub fn empty(icon_name: IconName, title: impl Into<SharedString>, hint: impl Int
             div()
                 .text_size(px(13.0))
                 .text_color(gpui_kit::rgb(0x93a1b1))
-                .child(title.into()),
+                .child(selectable_text(
+                    "empty-title",
+                    title,
+                    13.0,
+                    gpui_kit::rgb(0x93a1b1),
+                    false,
+                    FontWeight::NORMAL,
+                )),
         )
         .child(
             div()
@@ -263,7 +373,14 @@ pub fn empty(icon_name: IconName, title: impl Into<SharedString>, hint: impl Int
                 .max_w(px(430.0))
                 .text_size(px(11.5))
                 .text_color(gpui_kit::rgb(0x5d6b7c))
-                .child(hint.into()),
+                .child(selectable_text(
+                    "empty-hint",
+                    hint,
+                    11.5,
+                    gpui_kit::rgb(0x5d6b7c),
+                    false,
+                    FontWeight::NORMAL,
+                )),
         )
 }
 

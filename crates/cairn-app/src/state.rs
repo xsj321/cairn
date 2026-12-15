@@ -627,10 +627,10 @@ fn prometheus_component() -> Component {
                     let handle = cluster.clone();
                     let spawned = if explicit {
                         let handle = (*cluster).clone();
-                        let client = cairn_kube::prometheus::PrometheusClient::new(
+                        let client = Arc::new(cairn_kube::prometheus::PrometheusClient::new(
                             &cfg.url,
                             cfg.token.clone(),
-                        )?;
+                        )?);
                         let info = cairn_kube::metrics::ProviderInfo {
                             name: "Prometheus".into(),
                             endpoint: Some(client.endpoint().to_string()),
@@ -690,11 +690,12 @@ fn prometheus_component() -> Component {
 /// Poll a fixed endpoint. Shared with the discovered path once it is ready.
 fn run_poller(
     handle: cairn_kube::ClusterHandle,
-    client: cairn_kube::prometheus::PrometheusClient,
+    client: Arc<cairn_kube::prometheus::PrometheusClient>,
     stop: Arc<AtomicBool>,
     generation: u64,
     claims: bool,
 ) {
+    handle.set_prometheus_client(Some(client.clone()));
     let mut last_error: Option<String> = None;
     let mut interval = Duration::from_secs(2);
     loop {
@@ -786,7 +787,7 @@ fn run_discovery(
             &forward.url(),
             config.token.clone(),
         ) {
-            Ok(client) => client,
+            Ok(client) => Arc::new(client),
             Err(error) => {
                 handle.set_metrics_discovery(Some(error.clone()));
                 report_metrics_error(&handle, &mut last_error, error);
@@ -815,6 +816,7 @@ fn run_discovery(
             ),
         };
         let generation = handle.claim_external_metrics();
+        handle.set_prometheus_client(Some(prometheus.clone()));
         handle.set_metrics_provider(info);
         handle.set_metrics_available(true);
         handle.set_metrics_error(None);

@@ -166,6 +166,11 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   detail drawer starts at half the content area; dragging its splitter replaces that default
   with the operator's own width. The namespace filter is searchable and multi-select, and both topbar
   menus scroll instead of clipping a long kubeconfig or namespace list.
+- Expanded metric charts keep an independent time range per metric (30m/1h/3h/8h/12h), query
+  Prometheus history for that interval when a Prometheus provider is active, and fall back to
+  live in-memory samples without one. Request, limit and capacity thresholds are dashed.
+  Drawer text joins one selection document so it can be selected and copied with Ctrl/Cmd+C,
+  and Pod CPU/memory sparkline controls sit at the right edge of their rows.
 - Pod and Node tables and drawers show CPU in millicores (always suffixed `m`, never an unlabelled
   core fraction), memory in MiB/GiB, and network receive/transmit rates from Prometheus. Drawer
   charts mark requests and limits for pods, and capacity, total requests and total limits for
