@@ -241,7 +241,7 @@ pub fn is_dark(cx: &App) -> bool {
 
 // ---- metrics ---------------------------------------------------------------
 
-pub const SIDEBAR_WIDTH: f32 = 248.0;
+pub const SIDEBAR_WIDTH: f32 = 184.0;
 pub const RAIL_WIDTH: f32 = 52.0;
 pub const TOPBAR_HEIGHT: f32 = 46.0;
 pub const TABBAR_HEIGHT: f32 = 38.0;

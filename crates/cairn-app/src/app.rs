@@ -193,14 +193,12 @@ fn content_area_width(viewport: f32, sidebar_open: bool, ai_open: bool) -> f32 {
     (viewport - rail_width() - sidebar - ai).max(320.0)
 }
 
-/// The drawer overlays the content area instead of taking layout width. Keep
-/// it compact by default and cap it below half of the area so the resource
-/// list stays readable beside it.
+/// The drawer overlays the content area instead of taking layout width. It
+/// defaults to half of that area and can be dragged all the way to its full
+/// width.
 fn drawer_width_limits(viewport: f32, sidebar_open: bool, ai_open: bool) -> (f32, f32) {
     let parent = content_area_width(viewport, sidebar_open, ai_open);
-    let max = (parent * 0.45).clamp(360.0, 640.0).min(parent);
-    let min = crate::prefs::MIN_DETAIL_WIDTH.min(max);
-    (min, max)
+    (parent * 0.5, parent)
 }
 
 /// The drag machinery needs a view to render, but resizing has no ghost: the
@@ -957,12 +955,17 @@ impl Cairn {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
-        let (min_width, max_width) = drawer_width_limits(
-            f32::from(window.viewport_size().width),
-            self.sidebar_open,
-            self.ai_open,
-        );
-        let width = self.detail_width.clamp(min_width, max_width);
+        let viewport = f32::from(window.viewport_size().width);
+        let (min_width, max_width) =
+            drawer_width_limits(viewport, self.sidebar_open, self.ai_open);
+        let parent = content_area_width(viewport, self.sidebar_open, self.ai_open);
+        let default_width = parent * 0.5;
+        let width = if self.detail_width <= 0.0 {
+            default_width
+        } else {
+            self.detail_width
+        }
+        .clamp(min_width, max_width);
         let handle = div()
             .id("drawer-resize")
             .absolute()
@@ -985,15 +988,29 @@ impl Cairn {
                     // press does not leave the OS selection popup over the
                     // splitter while it is being dragged.
                     window.focus(&this.focus, cx);
+                    let viewport = f32::from(window.viewport_size().width);
+                    let parent =
+                        content_area_width(viewport, this.sidebar_open, this.ai_open);
+                    let (min_width, max_width) = drawer_width_limits(
+                        viewport,
+                        this.sidebar_open,
+                        this.ai_open,
+                    );
+                    let current = if this.detail_width <= 0.0 {
+                        parent * 0.5
+                    } else {
+                        this.detail_width
+                    }
+                    .clamp(min_width, max_width);
                     this.drawer_drag =
-                        Some((f32::from(event.position.x), this.detail_width));
+                        Some((f32::from(event.position.x), current));
                     cx.notify();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.drawer_drag.take().is_some() {
+                    if this.drawer_drag.take().is_some() && this.detail_width > 0.0 {
                         crate::prefs::set_detail_width(this.detail_width);
                     }
                     cx.notify();
@@ -1016,6 +1033,10 @@ impl Cairn {
                     let next = (start + delta).clamp(min, max);
                     if (next - this.detail_width).abs() > 0.5 {
                         this.detail_width = next;
+                        // Persist while dragging: the pointer is usually over
+                        // the drawer or content when released, so the handle
+                        // itself does not receive that mouse-up event.
+                        crate::prefs::set_detail_width(next);
                         cx.notify();
                     }
                 }),
@@ -2644,6 +2665,8 @@ impl Cairn {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(12.0))
                                     .text_color(if active { p.text } else { p.text_muted })
                                     .child(label),

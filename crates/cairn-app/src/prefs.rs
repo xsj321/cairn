@@ -29,7 +29,7 @@ struct Prefs {
     kubeconfig_files: Vec<String>,
     /// Extension panels pinned to the hotbar, keyed `extension/panel`.
     pinned: BTreeSet<String>,
-    /// Width of the detail drawer in logical pixels.
+    /// Width of the detail drawer in logical pixels; 0 means half the content area.
     detail_width: f32,
     ai_width: f32,
     /// Operator UI scale multiplier; 0 means automatic, based on the window size.
@@ -60,11 +60,10 @@ impl Default for Prefs {
     }
 }
 
-/// The drawer fits a 1280-wide window with the sidebar open and still leaves
-/// room for a table. Wider than this and the content area starts clipping.
-pub const DEFAULT_DETAIL_WIDTH: f32 = 440.0;
-/// Below this the metadata rows wrap into unreadable columns.
-pub const MIN_DETAIL_WIDTH: f32 = 320.0;
+/// Zero means "use half of the content area"; the drawer can then be dragged
+/// from half to the full width of its parent.
+pub const DEFAULT_DETAIL_WIDTH: f32 = 0.0;
+pub const MAX_DETAIL_WIDTH: f32 = 4096.0;
 /// The AI dock's default width and floor. Below the floor the composer wraps
 /// into unreadable fragments; above 720 the table disappears.
 pub const DEFAULT_AI_WIDTH: f32 = 420.0;
@@ -130,7 +129,7 @@ fn decode(text: &str) -> Prefs {
     prefs.detail_width = value
         .get("detail_width")
         .and_then(|width| width.as_f64())
-        .map(|width| (width as f32).clamp(320.0, 900.0))
+        .map(|width| (width as f32).clamp(0.0, MAX_DETAIL_WIDTH))
         .unwrap_or(DEFAULT_DETAIL_WIDTH);
     prefs.ai_width = value
         .get("ai_width")
@@ -398,7 +397,7 @@ pub fn set_detail_width(width: f32) {
     let Ok(mut prefs) = store().lock() else {
         return;
     };
-    prefs.detail_width = width.clamp(MIN_DETAIL_WIDTH, 900.0);
+    prefs.detail_width = width.clamp(0.0, MAX_DETAIL_WIDTH);
     save(&prefs);
 }
 

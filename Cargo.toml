@@ -15,7 +15,7 @@ members = [
 exclude = ["examples/wasm-component"]
 
 [workspace.package]
-version = "0.1.6-beta.5"
+version = "0.1.6-beta.6"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Cairn contributors"]
