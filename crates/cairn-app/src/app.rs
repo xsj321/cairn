@@ -1675,6 +1675,10 @@ impl Render for Cairn {
         let status = self.workspace.connection_status().unwrap_or_default();
         let ns_label = self.workspace.namespace_label();
         let ai_open = self.ai_open;
+        let toast = self
+            .toast
+            .clone()
+            .filter(|(_, _, at)| at.elapsed() < Duration::from_secs(4));
 
         // The window owns its size: `viewport_size()` is already in logical
         // pixels and GPUI applies the display scale when it lays out and draws.
@@ -1684,6 +1688,7 @@ impl Render for Cairn {
         // lets the layout engine reflow after a resize/maximize even when no
         // view was marked dirty.
         div()
+            .relative()
             .flex()
             .items_start()
             .justify_start()
@@ -1791,6 +1796,32 @@ impl Render for Cairn {
                     )
                     .when(self.palette_open, |el| el.child(self.palette(window, cx))),
             )
+            // Last in paint order, above the workbench and drawers, so action
+            // feedback such as a failed port-forward is always visible.
+            .when_some(toast, |el, (message, level, _)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(46.0))
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(px(560.0))
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(p.elevated)
+                                .border_1()
+                                .border_color(if level >= 2 { p.danger } else { p.success })
+                                .text_size(px(11.0))
+                                .text_color(p.text)
+                                .child(message),
+                        ),
+                )
+            })
     }
 }
 

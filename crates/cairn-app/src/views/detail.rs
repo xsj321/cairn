@@ -256,6 +256,9 @@ pub struct DetailView {
     text_selection: TextSelectionHandle,
     /// `target:port` keys whose `kubectl port-forward` child is starting.
     forward_pending: HashSet<String>,
+    /// Last failure per `target:port`, shown inline under the port row so a
+    /// failed forward never looks like a dead button.
+    forward_errors: HashMap<String, String>,
     scroll: ScrollHandle,
     events_scroll: ScrollHandle,
     yaml_scroll: UniformListScrollHandle,
@@ -324,6 +327,7 @@ impl DetailView {
             secret_revealed: false,
             text_selection: TextSelectionHandle::new("", _cx),
             forward_pending: HashSet::new(),
+            forward_errors: HashMap::new(),
             scroll: ScrollHandle::new(),
             events_scroll: ScrollHandle::new(),
             yaml_scroll: UniformListScrollHandle::new(),
@@ -1748,7 +1752,9 @@ impl DetailView {
                     .child(
                         div()
                             .id(SharedString::from(format!("{row_id}-stop")))
+                            .occlude()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap(px(4.0))
                             .h(px(22.0))
@@ -1797,7 +1803,9 @@ impl DetailView {
                 let pending_key = key.clone();
                 div()
                     .id(SharedString::from(format!("{row_id}-start")))
+                    .occlude()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(4.0))
                     .h(px(22.0))
@@ -1809,15 +1817,22 @@ impl DetailView {
                     .hover(|style| style.bg(p.hover))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let Some((kubeconfig, context)) = scope.clone() else {
-                            let _ = workbench.update(cx, |workbench, cx| {
-                                workbench.toast(
+                            let message = workbench
+                                .upgrade()
+                                .and_then(|workbench| {
                                     workbench
+                                        .read(cx)
                                         .port_forward_scope()
                                         .err()
-                                        .unwrap_or_else(|| "No cluster connected".into()),
-                                    2,
-                                    cx,
-                                );
+                                })
+                                .unwrap_or_else(|| "No cluster connected".into());
+                            let _ = detail.update(cx, |this, cx| {
+                                this.forward_errors
+                                    .insert(pending_key.clone(), message.clone());
+                                cx.notify();
+                            });
+                            let _ = workbench.update(cx, |workbench, cx| {
+                                workbench.toast(message, 2, cx);
                             });
                             return;
                         };
@@ -1830,6 +1845,7 @@ impl DetailView {
                         };
                         let _ = detail.update(cx, |this, cx| {
                             this.forward_pending.insert(pending_key.clone());
+                            this.forward_errors.remove(&pending_key);
                             cx.notify();
                         });
                         let weak = workbench.clone();
@@ -1841,6 +1857,7 @@ impl DetailView {
                         let namespace = namespace.clone();
                         let pending_key = pending_key.clone();
                         let spawn_target = target.clone();
+                        let error_key = pending_key.clone();
                         cx.spawn(async move |cx| {
                             let result = cx
                                 .background_executor()
@@ -1858,8 +1875,18 @@ impl DetailView {
                                     )
                                 })
                                 .await;
+                            let failure = result.as_ref().err().cloned();
                             let _ = notify.update(cx, |this, cx| {
                                 this.forward_pending.remove(&pending_key);
+                                match &failure {
+                                    Some(error) => {
+                                        this.forward_errors
+                                            .insert(error_key.clone(), error.clone());
+                                    }
+                                    None => {
+                                        this.forward_errors.remove(&error_key);
+                                    }
+                                }
                                 cx.notify();
                             });
                             let _ = weak.update(cx, |workbench, cx| match result {
@@ -1926,7 +1953,22 @@ impl DetailView {
                                         false,
                                         gpui_kit::FontWeight::NORMAL,
                                     )),
-                            ),
+                            )
+                            .when_some(self.forward_errors.get(&key).cloned(), |el, error| {
+                                el.child(
+                                    div()
+                                        .text_size(px(9.0))
+                                        .text_color(p.danger)
+                                        .child(selectable_text(
+                                            "forward-error",
+                                            error,
+                                            9.0,
+                                            p.danger,
+                                            false,
+                                            gpui_kit::FontWeight::NORMAL,
+                                        )),
+                                )
+                            }),
                     )
                     .child(control)
                     .into_any_element(),
