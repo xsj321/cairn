@@ -4661,8 +4661,10 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
                     .left(px(plot_left))
                     .right(px(0.0))
                     .top(px(top))
-                    .h(px(0.0))
-                    .border_t_1()
+                    // A zero-height box has no border quad to paint; one pixel
+                    // is the thinnest rule GPUI actually rasterises.
+                    .h(px(2.0))
+                    .border_t_2()
                     .border_dashed()
                     .border_color(overlay.color),
             );
