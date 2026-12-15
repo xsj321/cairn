@@ -13,6 +13,7 @@ pub mod live;
 pub mod metrics;
 pub mod mock;
 pub mod object;
+pub mod ports;
 pub mod rollout;
 pub mod store;
 pub mod terminal;

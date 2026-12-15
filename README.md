@@ -158,6 +158,10 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 - Pod logs open on the newest line. The filter highlights every match in place, with the rest of the
   line left readable. The tab strip has left/right arrows that light up only when the open tabs
   overflow; they scroll the strip a page at a time.
+- Pods, Services and EndpointSlices show their listening ports in both the table and the drawer.
+  Pod and Service ports (and EndpointSlice endpoints resolved to their target Pod) offer a local
+  `kubectl port-forward` on 127.0.0.1 with a copyable address and Stop control; simulated clusters
+  report that forwarding is unavailable.
 - Resource tables with columns, sorting, filtering, namespace scoping and per-kind column
   preferences that survive restarts. Columns fill the table width by default and scale
   proportionally with the window and open drawer; the drawer compresses columns and drops

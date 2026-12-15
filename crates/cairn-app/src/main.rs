@@ -6,6 +6,7 @@
 //! installed and the rest keeps running.
 
 mod app;
+mod port_forward;
 mod prefs;
 mod startup;
 mod state;

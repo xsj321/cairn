@@ -254,6 +254,8 @@ pub struct DetailView {
     /// Shared by every selectable text run in the drawer, so a drag can span
     /// labels and values and Ctrl+C copies the selected slice.
     text_selection: TextSelectionHandle,
+    /// `target:port` keys whose `kubectl port-forward` child is starting.
+    forward_pending: HashSet<String>,
     scroll: ScrollHandle,
     events_scroll: ScrollHandle,
     yaml_scroll: UniformListScrollHandle,
@@ -321,6 +323,7 @@ impl DetailView {
             applying: false,
             secret_revealed: false,
             text_selection: TextSelectionHandle::new("", _cx),
+            forward_pending: HashSet::new(),
             scroll: ScrollHandle::new(),
             events_scroll: ScrollHandle::new(),
             yaml_scroll: UniformListScrollHandle::new(),
@@ -1647,6 +1650,10 @@ impl DetailView {
             sections.push(section);
         }
 
+        if let Some(section) = self.ports_section(resource, cx) {
+            sections.push(section);
+        }
+
         match resource.kind {
             "Pod" => sections.push(self.pod_details(raw, cx)),
             "Node" => sections.push(self.node_details(raw, cx)),
@@ -1681,6 +1688,260 @@ impl DetailView {
             .py(px(10.0))
             .children(sections)
             .into_any_element()
+    }
+
+    /// Listening ports plus local port-forward controls for Pods, Services and
+    /// EndpointSlices (through the Pod each endpoint points at).
+    fn ports_section(
+        &mut self,
+        resource: &Resource,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> Option<AnyElement> {
+        let options = port_forward_options(resource);
+        if options.is_empty() {
+            return None;
+        }
+        let p = palette(cx);
+        let active = self
+            .workbench
+            .upgrade()
+            .map(|workbench| workbench.read(cx).port_forwards.views_for(&resource.uid))
+            .unwrap_or_default();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (index, option) in options.into_iter().enumerate() {
+            let key = format!("{}:{}", option.target, option.port);
+            let existing = active
+                .iter()
+                .find(|view| view.target == option.target && view.remote_port == option.port)
+                .cloned();
+            let pending = self.forward_pending.contains(&key);
+            let can_forward = option.protocol == "TCP";
+            let title = format!("{}/{}", option.port, option.protocol);
+            let subtitle = if option.protocol == "TCP" {
+                option.label.clone()
+            } else {
+                format!("{} · TCP only", option.label)
+            };
+            let row_id = format!("forward-{}-{}-{}", resource.uid, option.port, index);
+            let mut control: AnyElement = if let Some(view) = existing {
+                let url = format!("http://127.0.0.1:{}", view.local_port);
+                let stop_workbench = self.workbench.clone();
+                let stop_detail = cx.entity().downgrade();
+                let stop_id = view.id;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(selectable_text(
+                        "forward-url",
+                        url.clone(),
+                        9.5,
+                        p.success,
+                        true,
+                        gpui_kit::FontWeight::NORMAL,
+                    ))
+                    .child(copy_button(
+                        format!("{row_id}-copy"),
+                        url,
+                        p.text_faint,
+                    ))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{row_id}-stop")))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = stop_workbench.update(cx, |workbench, cx| {
+                                    workbench.port_forwards.stop(stop_id);
+                                    workbench.toast("port-forward stopped", 1, cx);
+                                });
+                                let _ = stop_detail.update(cx, |_, cx| cx.notify());
+                            })
+                            .child(icon(IconName::CircleStop, 11.0, p.danger))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child("Stop"),
+                            ),
+                    )
+                    .into_any_element()
+            } else if pending {
+                div()
+                    .text_size(px(9.5))
+                    .text_color(p.text_faint)
+                    .child("Starting…")
+                    .into_any_element()
+            } else if can_forward {
+                let workbench = self.workbench.clone();
+                let detail = cx.entity().downgrade();
+                let scope = self
+                    .workbench
+                    .upgrade()
+                    .and_then(|workbench| workbench.read(cx).port_forward_scope().ok());
+                let target = option.target.clone();
+                let label = option.label.clone();
+                let protocol = option.protocol.clone();
+                let port = option.port;
+                let uid = resource.uid.clone();
+                let namespace = resource
+                    .namespace
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string());
+                let pending_key = key.clone();
+                div()
+                    .id(SharedString::from(format!("{row_id}-start")))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let Some((kubeconfig, context)) = scope.clone() else {
+                            let _ = workbench.update(cx, |workbench, cx| {
+                                workbench.toast(
+                                    workbench
+                                        .port_forward_scope()
+                                        .err()
+                                        .unwrap_or_else(|| "No cluster connected".into()),
+                                    2,
+                                    cx,
+                                );
+                            });
+                            return;
+                        };
+                        let Some(id) = workbench.upgrade().map(|workbench| {
+                            workbench.update(cx, |workbench, _| {
+                                workbench.port_forwards.reserve_id()
+                            })
+                        }) else {
+                            return;
+                        };
+                        let _ = detail.update(cx, |this, cx| {
+                            this.forward_pending.insert(pending_key.clone());
+                            cx.notify();
+                        });
+                        let weak = workbench.clone();
+                        let notify = detail.clone();
+                        let target = target.clone();
+                        let label = label.clone();
+                        let protocol = protocol.clone();
+                        let uid = uid.clone();
+                        let namespace = namespace.clone();
+                        let pending_key = pending_key.clone();
+                        let spawn_target = target.clone();
+                        cx.spawn(async move |cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    crate::port_forward::spawn_forward(
+                                        id,
+                                        kubeconfig.as_deref(),
+                                        context.as_deref(),
+                                        &namespace,
+                                        &spawn_target,
+                                        port,
+                                        &protocol,
+                                        label,
+                                        uid,
+                                    )
+                                })
+                                .await;
+                            let _ = notify.update(cx, |this, cx| {
+                                this.forward_pending.remove(&pending_key);
+                                cx.notify();
+                            });
+                            let _ = weak.update(cx, |workbench, cx| match result {
+                                Ok(forward) => {
+                                    let local = forward.local_port;
+                                    workbench.port_forwards.insert(forward);
+                                    workbench.toast(
+                                        format!("forwarding 127.0.0.1:{local} → {target}:{port}"),
+                                        1,
+                                        cx,
+                                    );
+                                }
+                                Err(error) => {
+                                    workbench.toast(format!("port-forward failed: {error}"), 2, cx);
+                                }
+                            });
+                            let _ = notify.update(cx, |_, cx| cx.notify());
+                        })
+                        .detach();
+                    })
+                    .child(icon(IconName::PlugZap, 11.0, p.accent))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
+                            .child("Forward"),
+                    )
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            };
+
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .py(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(selectable_text(
+                                "port-list",
+                                title,
+                                10.5,
+                                p.text,
+                                true,
+                                gpui_kit::FontWeight::NORMAL,
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(9.0))
+                                    .text_color(p.text_faint)
+                                    .child(selectable_text(
+                                        "port-target",
+                                        subtitle,
+                                        9.0,
+                                        p.text_faint,
+                                        false,
+                                        gpui_kit::FontWeight::NORMAL,
+                                    )),
+                            ),
+                    )
+                    .child(control)
+                    .into_any_element(),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .mt(px(12.0))
+                .child(section_title("Ports"))
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     fn pod_details(&mut self, raw: &serde_json::Value, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
@@ -4815,6 +5076,86 @@ fn joined_strings(raw: &serde_json::Value, path: &str) -> String {
 
 /// `name: 80→8080/TCP (node 30080)` — the shape `kubectl get svc` prints, plus
 /// the node port when the Service is exposed on one.
+#[derive(Clone, Debug)]
+struct ForwardOption {
+    label: String,
+    target: String,
+    port: u16,
+    protocol: String,
+}
+
+/// Ports offered for local forwarding. Pods and Services forward directly;
+/// EndpointSlices resolve each endpoint's targetRef Pod so `kubectl
+/// port-forward` has a Pod to attach to.
+fn port_forward_options(resource: &Resource) -> Vec<ForwardOption> {
+    let raw = resource.raw.as_ref();
+    let mut options: Vec<ForwardOption> = Vec::new();
+    let mut push = |label: String, target: String, port: u16, protocol: String| {
+        if !options
+            .iter()
+            .any(|item| item.target == target && item.port == port && item.protocol == protocol)
+        {
+            options.push(ForwardOption {
+                label,
+                target,
+                port,
+                protocol,
+            });
+        }
+    };
+    match resource.kind {
+        "Pod" => {
+            for port in cairn_kube::ports::pod_ports(raw) {
+                push(
+                    format!("pod/{}", resource.name),
+                    format!("pod/{}", resource.name),
+                    port.port,
+                    port.protocol,
+                );
+            }
+        }
+        "Service" => {
+            for port in cairn_kube::ports::service_ports(raw) {
+                push(
+                    format!("service/{}", resource.name),
+                    format!("svc/{}", resource.name),
+                    port.port,
+                    port.protocol,
+                );
+            }
+        }
+        "EndpointSlice" => {
+            let ports = cairn_kube::ports::endpoint_slice_ports(raw);
+            for endpoint in jarr(raw, "endpoints") {
+                let target_ref = endpoint.get("targetRef");
+                if target_ref.and_then(|target| jstr(target, "kind")) != Some("Pod") {
+                    continue;
+                }
+                let Some(pod) = target_ref
+                    .and_then(|target| jstr(target, "name"))
+                    .filter(|name| !name.is_empty())
+                else {
+                    continue;
+                };
+                let address = jarr(endpoint, "addresses")
+                    .first()
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("endpoint");
+                for port in &ports {
+                    push(
+                        format!("endpoint {address} → pod/{pod}"),
+                        format!("pod/{pod}"),
+                        port.port,
+                        port.protocol.clone(),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    options
+}
+
 fn service_ports(raw: &serde_json::Value) -> String {
     let ports: Vec<String> = jarr(raw, "spec.ports")
         .iter()

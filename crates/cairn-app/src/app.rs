@@ -119,6 +119,8 @@ pub struct Cairn {
     /// repaint so the arrow enabled state can see the new max offset.
     tab_count_seen: usize,
     toast: Option<(String, u8, Instant)>,
+    /// Live local port-forwards; children die when stopped or the app exits.
+    pub port_forwards: crate::port_forward::PortForwardManager,
     last_version: u64,
     /// Last connection-status revision seen, so a connection that succeeds or
     /// fails without moving an object still repaints.
@@ -410,6 +412,7 @@ impl Cairn {
             tab_scroll: gpui_kit::ScrollHandle::new(),
             tab_count_seen: 0,
             toast: None,
+            port_forwards: crate::port_forward::PortForwardManager::new(),
             last_version: 0,
             last_status: 0,
             counter: 0,
@@ -712,6 +715,22 @@ impl Cairn {
             None => self.detail = None,
         }
         cx.notify();
+    }
+
+    /// kubeconfig/context used to launch `kubectl port-forward`. The simulated
+    /// cluster has no API server to tunnel to.
+    pub fn port_forward_scope(&self) -> Result<(Option<String>, Option<String>), String> {
+        match &self.workspace.cluster_source {
+            cairn_kube::ClusterSource::Demo => {
+                Err("Port forwarding is unavailable for the simulated cluster".into())
+            }
+            cairn_kube::ClusterSource::None => Err("No cluster connected".into()),
+            cairn_kube::ClusterSource::Kubeconfig { path, context, .. } => Ok((
+                (!path.trim().is_empty()).then(|| path.clone()),
+                (!context.trim().is_empty()).then(|| context.clone()),
+            )),
+            cairn_kube::ClusterSource::Url { .. } => Ok((None, None)),
+        }
     }
 
     pub fn toast(&mut self, message: impl Into<String>, level: u8, cx: &mut Context<Self>) {

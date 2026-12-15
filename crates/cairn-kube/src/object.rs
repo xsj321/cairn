@@ -357,24 +357,14 @@ fn pod_mem(v: &Value) -> i64 {
 /// Container ports, as `80/TCP,9090/TCP`. Port names are not shown: the number
 /// and protocol are what an operator reaches the pod on.
 fn pod_ports(v: &Value) -> String {
-    let mut ports: Vec<String> = Vec::new();
-    for container in jarr(v, "spec.containers") {
-        for port in jarr(container, "ports") {
-            let number = jint(port, "containerPort").unwrap_or(0);
-            if number == 0 {
-                continue;
-            }
-            let protocol = jstr(port, "protocol").unwrap_or("TCP");
-            let entry = format!("{number}/{protocol}");
-            if !ports.contains(&entry) {
-                ports.push(entry);
-            }
-        }
-    }
+    let ports: Vec<String> = crate::ports::pod_ports(v)
+        .iter()
+        .map(crate::ports::ListenerPort::compact)
+        .collect();
     if ports.is_empty() {
         "—".into()
     } else {
-        ports.join(",")
+        ports.join(", ")
     }
 }
 
@@ -406,22 +396,49 @@ fn svc_type(v: &Value) -> String {
 }
 
 fn svc_ports(v: &Value) -> String {
-    let ports: Vec<String> = jarr(v, "spec.ports")
+    let ports: Vec<String> = crate::ports::service_ports(v)
         .iter()
-        .map(|p| {
-            let port = jint(p, "port").unwrap_or(0);
-            let node = jint(p, "nodePort");
-            match node {
-                Some(np) => format!("{port}:{np}"),
-                None => format!("{port}"),
-            }
-        })
+        .map(crate::ports::ListenerPort::service)
         .collect();
     if ports.is_empty() {
         "—".into()
     } else {
         ports.join(", ")
     }
+}
+
+fn endpoint_slice_ports(v: &Value) -> String {
+    let ports: Vec<String> = crate::ports::endpoint_slice_ports(v)
+        .iter()
+        .map(crate::ports::ListenerPort::compact)
+        .collect();
+    if ports.is_empty() {
+        "—".into()
+    } else {
+        ports.join(", ")
+    }
+}
+
+fn endpoint_slice_addresses(v: &Value) -> String {
+    let mut addresses = Vec::new();
+    for endpoint in jarr(v, "endpoints") {
+        for address in jarr(endpoint, "addresses") {
+            if let Some(address) = address.as_str() {
+                if !addresses.iter().any(|existing| existing == address) {
+                    addresses.push(address.to_string());
+                }
+            }
+        }
+    }
+    if addresses.is_empty() {
+        "—".into()
+    } else {
+        addresses.join(", ")
+    }
+}
+
+fn endpoint_slice_count(v: &Value) -> String {
+    jarr(v, "endpoints").len().to_string()
 }
 
 fn node_status(v: &Value) -> String {
@@ -645,6 +662,17 @@ static PVC_COLUMNS: &[Column] = &[
     Column::numeric("Age", 52.0, age, |v| -created_key(v)),
 ];
 
+static ENDPOINT_SLICE_COLUMNS: &[Column] = &[
+    Column::text("Name", 150.0, name),
+    Column::text("Namespace", 92.0, namespace),
+    Column::text("Addresses", 176.0, endpoint_slice_addresses),
+    Column::text("Ports", 96.0, endpoint_slice_ports),
+    Column::numeric("Endpoints", 68.0, endpoint_slice_count, |v| {
+        jarr(v, "endpoints").len() as i64
+    }),
+    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
+];
+
 static GENERIC_COLUMNS: &[Column] = &[
     Column::text("Name", 156.0, name),
     Column::text("Namespace", 92.0, namespace),
@@ -765,7 +793,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "discovery.k8s.io/v1",
         namespaced: true,
         category: Category::Network,
-        columns: GENERIC_COLUMNS,
+        columns: ENDPOINT_SLICE_COLUMNS,
         summary: "The addresses behind a service",
     },
     KindInfo {
