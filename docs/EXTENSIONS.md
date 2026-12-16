@@ -307,10 +307,12 @@ extensions/
     component.wasm
 ```
 
-Startup order: `extensions/` next to the executable, then `extensions/` in the working
-directory. If neither has a manifest, the bundled examples are used so a fresh checkout still
-shows the mechanism. Manifests are sorted by path; a bad one is reported and skipped without
-affecting the rest.
+At startup Cairn checks `extensions/` next to the executable, then the macOS bundle's
+`Contents/Resources/extensions/`, then `extensions/` in the working directory. The first
+directory that contains at least one manifest wins; directories are not merged. If none has a
+manifest, the bundled examples are used so a fresh checkout still shows the mechanism. Manifests
+are sorted by path; a bad one is reported and skipped without affecting the rest. See §12 for
+the exact per-platform paths, trust setup and when a restart is required.
 
 `module` is a relative path inside the component's own directory. Absolute paths, drive letters,
 `..` segments and symlinks that resolve outside the directory are rejected at load time, before
@@ -421,3 +423,68 @@ component a user ever installs.
 - [ ] `panels[].id` values are unique and `renderer` names a registered generic renderer
 - [ ] Every cross-boundary side effect is listed in `external_effects` with a compensation note
 - [ ] Disable/enable through `Loader::render` and a failed `hot_swap` rollback are each verified once
+
+## 12. Installation, trust setup and reload semantics
+
+This section records the operational contract around a component: where files go, how a third
+party satisfies the trust policy, and when Cairn rescans them.
+
+### 12.1 Where Cairn looks
+
+| platform / package | directory scanned first |
+|---|---|
+| Windows installer (per-user, default) | `%LOCALAPPDATA%\Programs\Cairn\extensions\` |
+| Windows portable | `<directory containing Cairn.exe>\extensions\` |
+| macOS app bundle | `Cairn.app/Contents/Resources/extensions/` |
+| source checkout / fallback | `<current working directory>/extensions/` |
+
+The probe order in `ExtensionSet::load_default_with` is: executable-adjacent `extensions/`,
+macOS `Contents/Resources/extensions/`, then working-directory `extensions/`. The **first
+directory with at least one manifest wins**; Cairn does not merge several extension roots. A
+`trust.json` belongs to the selected directory and governs every module in it. There is no
+extension-specific environment variable and no separate per-user `%APPDATA%\Cairn\extensions`
+root today: the installer's per-user directory under `%LOCALAPPDATA%\Programs\Cairn` is the
+writable installation location.
+
+### 12.2 Delivering a third-party component
+
+1. Compile the implementation yourself for the target:
+   - **Windows:** a `.dll` (`cdylib`) exporting the ABI v1 symbol `cairn_extension_v1`, or a
+     `.wasm` module.
+   - **macOS:** `.wasm` only; the native `.dll` loader is Windows-only.
+2. Write `manifest.json` (or a flat `<name>.json` for a host-compiled in-process `entry`) and
+   put a dynamic component in its own directory:
+   `extensions/<component>/manifest.json` + the named `.dll` / `.wasm` file.
+3. Copy that directory into the active extensions directory from §12.1.
+4. Satisfy `trust.json` beside it:
+   - `.wasm`: compute the file's SHA-256 and add it to `sha256` (or deliberately set
+     `allow_unsigned: true`).
+   - `.dll`: embed an Authenticode signature the OS trusts (optionally restricted by
+     `publishers`), or pin its SHA-256 in `sha256`, or deliberately set
+     `allow_unsigned: true`.
+   - There is one policy per extensions directory, not one per component; list every pinned
+     digest in the same `trust.json`. A missing file is strict, a malformed file is reported and
+     also falls back to strict. Rebuilding a module changes its digest, so update the pin.
+5. Start Cairn (or restart it if it was already running; see §12.3).
+
+**No host rebuild is needed** for an ABI-v1 `.dll` or `.wasm` component that uses the existing
+loaders and declarative or registered panels. An in-process `entry` names a factory compiled
+into Cairn itself (`default_factories` / `cairn_ai::builtin_specs`), so adding one requires
+rebuilding the host. Adding a new generic `renderer` or arbitrary GPUI view code likewise
+requires a host change; third-party UI is limited to declarative `view` panels.
+
+### 12.3 Reload and restart behavior
+
+| event | behavior |
+|---|---|
+| Files and `trust.json` are in place before launch | Scanned on startup; no extra restart needed. |
+| Add, replace or remove a manifest/module/`trust.json` while Cairn is running | **No filesystem watcher or Rescan button exists.** Restart Cairn to rescan and re-read the policy. |
+| Open a new cluster session after changing files | A new session builds a new `Workspace` and scans the extensions directory again for that session; existing sessions keep their already-loaded set. Prefer a full restart when installing or upgrading. |
+| Disable or enable an already-discovered extension in the Extensions page | Live reconciliation through `Loader::render`: the fiber is retired/rebuilt in the running process, without restarting Cairn. This does not rescan the disk. |
+| Edit a loaded manifest/module on disk | Not observed until restart; the running fiber keeps its loaded bytes and manifest. |
+| Change `trust.json` on disk | Not observed until restart / a fresh scan. |
+| `Loader::hot_swap` | Transactional runtime API for swapping an already-built configuration with rollback; it is not wired to a filesystem watcher, so it is not disk hot-reload. |
+
+The "process never restarts" guarantees elsewhere in this document describe fiber/provider
+reconciliation after a component is already known to the runtime; they do **not** mean that new
+files dropped into `extensions/` are picked up automatically while Cairn is running.
