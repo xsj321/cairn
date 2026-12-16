@@ -108,7 +108,7 @@ published the same way, on the 0.1.5 line.
 
 `v0.1.5` is the stable release for that line and carries Windows x64 plus the
 macOS arm64 zip; the macOS workflow uploaded the arm64 asset to the existing
-release. `v0.1.6-beta.1` through `v0.1.6-beta.4` are published prereleases on the next
+release. `v0.1.6-beta.1` through `v0.1.6-beta.5` are published prereleases on the next
 line. Their tags and the published assets are the
 copies that matter.
 
