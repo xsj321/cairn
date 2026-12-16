@@ -1,12 +1,12 @@
 //! Settings: appearance, cluster source, detected kubeconfigs, shortcuts.
+use cairn_ui::theme::px;
 
 use cairn_core::Context as CoreContext;
 use cairn_ui::theme::{Mode, RADIUS, Theme, palette};
 use cairn_ui::widget::{TextBox, badge, button, divider, dot, icon, section_title};
 use gpui_kit::{
-    AnyElement, App, Entity, MouseButton, PathPromptOptions, Render, WeakEntity, Window, div,
-    prelude::*, px,
-};
+    AnyElement, Entity, MouseButton, PathPromptOptions, Render, WeakEntity, Window, div,
+    prelude::*, };
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
@@ -26,6 +26,8 @@ pub struct SettingsView {
     /// Extra kubeconfig files, mirrored from the preferences store.
     files: Vec<String>,
     file_input: Entity<TextBox>,
+    /// One alias editor per discovered context, keyed by context name.
+    alias_inputs: Vec<(String, Entity<TextBox>)>,
 }
 
 impl SettingsView {
@@ -43,14 +45,26 @@ impl SettingsView {
             }
             input
         });
+        let alias_inputs = discovery
+            .contexts
+            .iter()
+            .map(|context| {
+                (
+                    context.name.clone(),
+                    alias_input(workbench.clone(), &context.name, cx),
+                )
+            })
+            .collect();
+        let docs = crate::prefs::kubeconfig_files();
         SettingsView {
             workbench,
             core,
             contexts: discovery.contexts,
             errors: discovery.errors,
             metrics_url,
-            files: crate::prefs::kubeconfig_files(),
+            files: docs,
             file_input,
+            alias_inputs,
         }
     }
 
@@ -63,8 +77,51 @@ impl SettingsView {
         self.files = crate::prefs::kubeconfig_files();
         self.contexts = discovery.contexts;
         self.errors = discovery.errors;
+        self.alias_inputs
+            .retain(|(name, _)| self.contexts.iter().any(|context| &context.name == name));
+        for context in &self.contexts {
+            if !self
+                .alias_inputs
+                .iter()
+                .any(|(name, _)| name == &context.name)
+            {
+                let input = alias_input(self.workbench.clone(), &context.name, cx);
+                self.alias_inputs.push((context.name.clone(), input));
+            }
+        }
         cx.notify();
     }
+}
+
+fn alias_input(
+    workbench: WeakEntity<Cairn>,
+    name: &str,
+    cx: &mut gpui_kit::Context<SettingsView>,
+) -> Entity<TextBox> {
+    let name = name.to_string();
+    let alias = crate::prefs::cluster_alias(&name).unwrap_or_default();
+    cx.new(|cx| {
+        let mut input = TextBox::new("Optional alias", cx);
+        if !alias.is_empty() {
+            input.set_text(alias, cx);
+        }
+        input.on_change({
+            let name = name.clone();
+            let workbench = workbench.clone();
+            move |value, _window, cx| {
+                let trimmed = value.trim();
+                crate::prefs::set_cluster_alias(
+                    &name,
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    },
+                );
+                let _ = workbench.update(cx, |_, cx| cx.notify());
+            }
+        })
+    })
 }
 
 impl Render for SettingsView {
@@ -73,6 +130,83 @@ impl Render for SettingsView {
         let dark = cx.global::<Theme>().mode == Mode::Dark;
         let weak_theme = self.workbench.clone();
         let weak_cluster = self.workbench.clone();
+        let weak_scale = self.workbench.clone();
+        let weak_self = cx.entity().downgrade();
+
+        let current_scale = crate::prefs::ui_scale();
+        let scale_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .py(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(div().text_size(px(12.0)).child("UI scale"))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.text_faint)
+                            .child("Auto follows the logical screen size; override when text is too small or large"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .children(
+                        [("Auto", 0.0f32), ("75%", 0.75), ("100%", 1.0), ("125%", 1.25), ("150%", 1.5), ("175%", 1.75), ("200%", 2.0)]
+                            .into_iter()
+                            .map(|(label, preset)| {
+                                let weak = weak_scale.clone();
+                                let weak_self = weak_self.clone();
+                                let active = (current_scale - preset).abs() < 0.001;
+                                div()
+                                    .id(gpui_kit::SharedString::from(format!("scale-{label}")))
+                                    .flex()
+                                    .items_center()
+                                    .h(px(24.0))
+                                    .px(px(7.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if active { p.accent } else { p.border })
+                                    .when(active, |el| el.bg(p.accent_soft))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(if active { p.accent } else { p.text_muted })
+                                            .child(label),
+                                    )
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        let effective = if preset <= 0.0 {
+                                            let logical_height = window
+                                                .display(cx)
+                                                .map(|display| {
+                                                    f32::from(display.bounds().size.height)
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    f32::from(window.viewport_size().height)
+                                                });
+                                            cairn_ui::theme::auto_scale_for_height(logical_height)
+                                        } else {
+                                            preset
+                                        };
+                                        crate::prefs::set_ui_scale(preset);
+                                        cairn_ui::theme::set_ui_scale(effective);
+                                        let _ = weak.update(cx, |_, cx| {
+                                            cx.refresh_windows();
+                                            cx.notify();
+                                        });
+                                        let _ = weak_self.update(cx, |_, cx| cx.notify());
+                                    })
+                            }),
+                    ),
+            );
 
         let appearance = div()
             .flex()
@@ -128,7 +262,8 @@ impl Render for SettingsView {
                                     .child(if dark { "Dark" } else { "Light" }),
                             ),
                     ),
-            );
+            )
+            .child(scale_row);
 
         let (cluster_name, cluster_detail, cluster_ok, cluster_error) = {
             let wb = self.workbench.upgrade();
@@ -282,9 +417,14 @@ impl Render for SettingsView {
                             .text_color(p.danger)
                             .child(error.clone())
                     }))
-                    .children(self.contexts.iter().take(6).map(|context| {
+                    .children(self.contexts.iter().map(|context| {
                         let weak = weak_cluster.clone();
                         let name = context.name.clone();
+                        let alias_input = self
+                            .alias_inputs
+                            .iter()
+                            .find(|(context_name, _)| context_name == &name)
+                            .map(|(_, input)| input.clone());
                         div()
                             .id(gpui_kit::SharedString::from(format!("ctx-{name}")))
                             .flex()
@@ -311,6 +451,9 @@ impl Render for SettingsView {
                                             .child(context.server.clone()),
                                     ),
                             )
+                            .when_some(alias_input, |el, input| {
+                                el.child(div().w(px(130.0)).child(input))
+                            })
                             .child(
                                 div()
                                     .id(gpui_kit::SharedString::from(format!("connect-{name}")))
@@ -767,6 +910,7 @@ impl Render for SettingsView {
 
         div()
             .id("settings-scroll")
+            .occlude()
             .flex()
             .flex_col()
             .flex_1()

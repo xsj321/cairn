@@ -11,6 +11,7 @@
 //! [`TerminalSession`], which closes the socket and joins the reader thread —
 //! the inverse of the connection the pane created, in the same place the rest
 //! of the workbench keeps it.
+use cairn_ui::theme::px;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -24,7 +25,7 @@ use cairn_ui::widget::{badge, icon};
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     AnyElement, FocusHandle, Font, KeyDownEvent, MouseButton, Render, Rgba, WeakEntity, Window,
-    canvas, div, prelude::*, px, rgb,
+    canvas, div, prelude::*, rgb,
 };
 use vt100::{Color, Parser};
 

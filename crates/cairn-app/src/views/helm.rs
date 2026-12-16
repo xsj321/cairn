@@ -10,6 +10,7 @@
 //! create a new revision Secret and mark the previous one superseded. Faking
 //! that by editing a Secret would leave the workloads untouched. DEMO has no
 //! real cluster, so writes are disabled there instead of being simulated (§6.1).
+use cairn_ui::theme::px;
 
 use std::process::Command;
 use std::sync::Arc;
@@ -21,8 +22,7 @@ use cairn_ui::widget::table::{Cell, Row, TableColumn, data_table};
 use cairn_ui::widget::{TextBox, badge, empty, icon, kv_mono};
 use gpui_kit::{
     AnyElement, App, Entity, MouseButton, Render, SharedString, UniformListScrollHandle,
-    WeakEntity, Window, div, prelude::*, px,
-};
+    WeakEntity, Window, div, prelude::*, };
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
@@ -597,39 +597,40 @@ impl Render for HelmView {
         // is logical already; dividing by the display scale would undercount
         // the available width on high-DPI screens.
         let viewport = window.viewport_size();
-        let viewport_width = f32::from(viewport.width);
-        let workbench = wb.read(cx);
-        let drawer = if workbench.has_drawer() {
-            workbench.drawer_width_for(viewport_width)
-        } else {
-            0.0
-        };
-        let ai = workbench.ai_width_for(viewport_width);
-        drop(workbench);
-        let available = (viewport_width
-            - (cairn_ui::theme::RAIL_WIDTH + cairn_ui::theme::SIDEBAR_WIDTH)
-            - drawer
-            - ai
-            - 8.0)
-            .max(280.0);
-        let mut all_columns = vec![
-            TableColumn::new("Release", 150.0),
-            TableColumn::new("Status", 90.0),
-            TableColumn::new("Chart", 120.0),
-            TableColumn::new("Version", 70.0).numeric(),
-            TableColumn::new("Namespace", 92.0),
-            TableColumn::new("Revision", 64.0).numeric(),
-            TableColumn::new("Updated", 100.0),
+        let available = f32::from(viewport.width)
+            - (crate::app::rail_width() + cairn_ui::theme::SIDEBAR_WIDTH)
+            - 8.0;
+        let all_columns = vec![
+            TableColumn::new("Release", 180.0).flexible(),
+            TableColumn::new("Status", 110.0),
+            TableColumn::new("Chart", 140.0),
+            TableColumn::new("Version", 80.0).numeric(),
+            TableColumn::new("Namespace", 100.0),
+            TableColumn::new("Revision", 70.0).numeric(),
+            TableColumn::new("Updated", 120.0),
         ];
-        // Helm has seven compact columns; scale them proportionally to fill
-        // the list instead of dropping them behind a narrow drawer.
-        let total: f32 = all_columns.iter().map(|column| column.width).sum();
-        let scale = available / total;
-        for column in &mut all_columns {
-            column.width *= scale;
+        let mut used = 0.0;
+        let mut visible = 0usize;
+        for (index, column) in all_columns.iter().enumerate() {
+            let width = if column.flex { 150.0 } else { column.width };
+            if index > 0 && used + width > available {
+                break;
+            }
+            used += width;
+            visible += 1;
         }
-        let columns = Arc::new(all_columns);
-        let rows = self.rows.clone();
+        let visible = visible.max(2).min(all_columns.len());
+        let columns = Arc::new(all_columns.into_iter().take(visible).collect::<Vec<_>>());
+        let rows = Arc::new(
+            self.rows
+                .iter()
+                .map(|row| Row {
+                    id: row.id.clone(),
+                    cells: row.cells.iter().take(visible).cloned().collect(),
+                    selected: false,
+                })
+                .collect::<Vec<_>>(),
+        );
         let selected = self.selected.clone();
         let list = cx.entity().downgrade();
         let count = self.releases.len();
@@ -746,7 +747,7 @@ impl Render for HelmView {
                     selected.map(SharedString::from),
                     None,
                     self.scroll.clone(),
-                    move |index: usize, _window, cx| {
+                    move |index: usize, _button, _click_count, _modifiers, _window, cx| {
                         let _ = list.update(cx, |this, cx| {
                             this.selected = this
                                 .releases
@@ -757,6 +758,8 @@ impl Render for HelmView {
                         });
                     },
                     |_index: usize, _window, _cx| {},
+                    None,
+                    None,
                     None,
                 ))
             })

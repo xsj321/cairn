@@ -43,12 +43,33 @@ fn sync_once_with_versions(
     client: &KubeClient,
     store: &Store,
 ) -> (usize, Option<String>, HashMap<&'static str, String>) {
+    let custom = crate::api::discovered_kinds();
+    let kinds: Vec<&'static str> = SYNC_KINDS
+        .iter()
+        .copied()
+        .chain(custom.into_iter())
+        .collect();
+    let workers = kinds.len().clamp(1, 8);
+    let queue = std::sync::Mutex::new(kinds.into_iter());
+    let results = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        // A single slow or unavailable kind must not hold up every other
+        // kind; each worker lists one kind at a time against the shared store.
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let kind = { queue.lock().unwrap().next() };
+                let Some(kind) = kind else { break };
+                let result = sync_kind(client, store, kind);
+                results.lock().unwrap().push((kind, result));
+            });
+        }
+    });
+
     let mut total = 0;
     let mut first_error: Option<String> = None;
     let mut versions = HashMap::new();
-    let custom = crate::api::discovered_kinds();
-    for kind in SYNC_KINDS.iter().copied().chain(custom.into_iter()) {
-        match sync_kind(client, store, kind) {
+    for (kind, result) in results.into_inner().unwrap() {
+        match result {
             Ok((count, version)) => {
                 total += count;
                 if let Some(version) = version {
@@ -282,6 +303,11 @@ pub fn spawn(info: ClusterInfo, context: KubeContext) -> ClusterHandle {
     handle
 }
 
+/// How many times a failed initial connection is retried before giving up.
+/// Local configuration errors (bad kubeconfig, a refused credential plugin)
+/// are not retried: nothing about them changes by waiting.
+const CONNECT_RETRIES: u32 = 5;
+
 fn connect(handle: ClusterHandle, context: KubeContext, store: Arc<Store>, stop: Arc<AtomicBool>) {
     let client = match KubeClient::from_context(&context) {
         Ok(client) => Arc::new(client),
@@ -298,104 +324,158 @@ fn connect(handle: ClusterHandle, context: KubeContext, store: Arc<Store>, stop:
         return;
     }
 
-    // Ask the server what it serves before the first pass, so custom resources
-    // are part of the very first sync instead of appearing a pass later.
-    crate::api::clear_discovered();
-    match crate::client::discover(&client) {
-        Ok(discovered) => {
-            for item in discovered {
-                if crate::object::kind_info(&item.kind).is_some() {
-                    continue; // a built-in kind, already has a static path
+    let mut probe = None;
+    let mut synced = 0;
+    let mut error = None;
+    let mut versions = HashMap::new();
+    for attempt in 0..=CONNECT_RETRIES {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        // Ask the server what it serves before the first pass, so custom
+        // resources are part of the very first sync instead of appearing a
+        // pass later. Discovery and the first list pass each fan out over
+        // several connections; one slow API group no longer serialises all
+        // the others behind it.
+        crate::api::clear_discovered();
+        match crate::client::discover(&client) {
+            Ok(discovered) => {
+                for item in discovered {
+                    if crate::object::kind_info(&item.kind).is_some() {
+                        continue; // a built-in kind, already has a static path
+                    }
+                    let kind = crate::object::intern(&item.kind);
+                    crate::api::register_discovered(
+                        kind,
+                        crate::api::ApiResource {
+                            prefix: crate::object::intern(&item.prefix),
+                            plural: crate::object::intern(&item.plural),
+                            namespaced: item.namespaced,
+                        },
+                    );
                 }
-                let kind = crate::object::intern(&item.kind);
-                crate::api::register_discovered(
-                    kind,
-                    crate::api::ApiResource {
-                        prefix: crate::object::intern(&item.prefix),
-                        plural: crate::object::intern(&item.plural),
-                        namespaced: item.namespaced,
-                    },
-                );
+            }
+            Err(_) => {
+                // Discovery needs cluster-wide read on /api and /apis; a user
+                // who cannot read them still gets the built-in kinds.
             }
         }
-        Err(_) => {
-            // Discovery needs cluster-wide read on /api and /apis; a user who
-            // cannot read them still gets the built-in kinds.
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+
+        // The version probe runs alongside the first full pass instead of
+        // before it.
+        let (version_result, first_pass) = std::thread::scope(|scope| {
+            let version_thread = scope.spawn(|| client.version());
+            let first_pass = sync_once_with_versions(&client, &store);
+            let version_result = version_thread.join().ok().flatten();
+            (version_result, first_pass)
+        });
+        probe = version_result;
+        let (count, pass_error, pass_versions) = first_pass;
+        synced = count;
+        error = pass_error;
+        versions = pass_versions;
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match &error {
+            Some(pass_error) if synced == 0 => {
+                if attempt == CONNECT_RETRIES {
+                    handle.mark_failed(
+                        format!("cannot reach {}: {pass_error}", handle.info().server),
+                        0,
+                    );
+                    return;
+                }
+                // Brief exponential backoff, capped so a recovered server is
+                // picked up soon after it comes back.
+                let delay = Duration::from_secs(1u64 << attempt.min(3));
+                handle.mark_failed(
+                    format!(
+                        "cannot reach {}: {pass_error} (retry {}/{CONNECT_RETRIES})",
+                        handle.info().server,
+                        attempt + 1
+                    ),
+                    0,
+                );
+                sleep_interruptible(&stop, delay);
+            }
+            Some(pass_error) => {
+                handle.mark_partial(pass_error.clone(), synced);
+                break;
+            }
+            None => {
+                handle.mark_connected(synced);
+                break;
+            }
         }
     }
-    if stop.load(Ordering::Relaxed) {
-        return;
-    }
 
-    let probe = client.version();
-    let (synced, error, versions) = sync_once_with_versions(&client, &store);
-    if stop.load(Ordering::Relaxed) {
-        return;
-    }
     if let Some(version) = probe {
         handle.set_version(version);
     }
-    poll_builtin_metrics(&handle, &client, &store);
-    handle.record_usage_sample();
-    match &error {
-        Some(error) if synced == 0 => {
-            handle.mark_failed(format!("cannot reach {}: {error}", handle.info().server), 0);
-        }
-        Some(error) => handle.mark_partial(error.clone(), synced),
-        None => handle.mark_connected(synced),
-    }
-
-    let mut watchers = Vec::new();
-    let custom = crate::api::discovered_kinds();
-    for kind in SYNC_KINDS.iter().copied().chain(custom.into_iter()) {
-        let Some(version) = versions.get(&kind).cloned() else {
-            handle.set_sync_mode(kind, SyncMode::Polling);
+    {
+        // The connection is reported before the optional metrics-server probe
+        // runs: a cluster without metrics-server must open at once, not wait
+        // for two more timeouts.
+        let mut watchers = Vec::new();
+        let custom = crate::api::discovered_kinds();
+        for kind in SYNC_KINDS.iter().copied().chain(custom.into_iter()) {
+            let Some(version) = versions.get(&kind).cloned() else {
+                handle.set_sync_mode(kind, SyncMode::Polling);
+                let watcher_client = (*client).clone();
+                let watcher_store = store.clone();
+                let watcher_stop = stop.clone();
+                if let Ok(thread) = thread::Builder::new()
+                    .name(format!("cairn-poll-{kind}"))
+                    .spawn(move || poll_kind(&watcher_client, &watcher_store, kind, &watcher_stop))
+                {
+                    watchers.push(thread);
+                }
+                continue;
+            };
+            let watcher_handle = handle.clone();
             let watcher_client = (*client).clone();
             let watcher_store = store.clone();
             let watcher_stop = stop.clone();
-            if let Ok(thread) = thread::Builder::new()
-                .name(format!("cairn-poll-{kind}"))
-                .spawn(move || poll_kind(&watcher_client, &watcher_store, kind, &watcher_stop))
-            {
+            let spawned = thread::Builder::new()
+                .name(format!("cairn-watch-{kind}"))
+                .spawn(move || {
+                    watch_kind(
+                        watcher_handle,
+                        watcher_client,
+                        watcher_store,
+                        kind,
+                        version,
+                        watcher_stop,
+                    )
+                });
+            if let Ok(thread) = spawned {
                 watchers.push(thread);
             }
-            continue;
-        };
-        let watcher_handle = handle.clone();
-        let watcher_client = (*client).clone();
-        let watcher_store = store.clone();
-        let watcher_stop = stop.clone();
-        let spawned = thread::Builder::new()
-            .name(format!("cairn-watch-{kind}"))
-            .spawn(move || {
-                watch_kind(
-                    watcher_handle,
-                    watcher_client,
-                    watcher_store,
-                    kind,
-                    version,
-                    watcher_stop,
-                )
-            });
-        if let Ok(thread) = spawned {
-            watchers.push(thread);
         }
-    }
 
-    // The object plane now lives in the watchers. This loop keeps the metric
-    // overlay fresh and records usage history at its own cadence.
-    while !stop.load(Ordering::Relaxed) {
-        sleep_interruptible(&stop, INTERVAL);
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
+        // Metrics come after the object plane is already usable.
         poll_builtin_metrics(&handle, &client, &store);
         handle.record_usage_sample();
-    }
 
-    // Unloading the component sets stop; join so no watcher survives the fiber.
-    for watcher in watchers {
-        let _ = watcher.join();
+        // The object plane now lives in the watchers. This loop keeps the metric
+        // overlay fresh and records usage history at its own cadence.
+        while !stop.load(Ordering::Relaxed) {
+            sleep_interruptible(&stop, INTERVAL);
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            poll_builtin_metrics(&handle, &client, &store);
+            handle.record_usage_sample();
+        }
+
+        // Unloading the component sets stop; join so no watcher survives the fiber.
+        for watcher in watchers {
+            let _ = watcher.join();
+        }
     }
 }
 

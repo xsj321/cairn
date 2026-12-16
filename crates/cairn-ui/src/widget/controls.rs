@@ -1,11 +1,12 @@
 //! Small presentation pieces shared by every screen.
+use crate::theme::px;
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use gpui_kit::base::{SelectableText, TextSelectionHandle};
-use gpui_kit::{AnyElement, App, ClipboardItem, FontWeight, IntoElement, MouseDownEvent, MouseButton, Rgba, SharedString, TextStyleRefinement, Window, div, prelude::*, px, svg};
+use gpui_kit::{AnyElement, App, ClipboardItem, FontWeight, IntoElement, MouseDownEvent, MouseButton, Rgba, SharedString, TextStyleRefinement, Window, div, prelude::*, svg};
 use gpui_kit::assets::{IconName, IconNamed};
 
 use crate::theme::{FONT_MONO, FONT_UI, RADIUS};

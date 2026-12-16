@@ -156,10 +156,18 @@ pub fn format_mem(mib: i64) -> String {
     }
 }
 
-/// CPU usage in the table: always millicores, so `1500m` cannot be mistaken for
-/// 1.5 of some other unit. (The compact [`format_cpu`] is for capacity labels.)
+/// CPU usage in the table. Sub-core values stay in millicores, while values
+/// above one core use cores with trailing zeros trimmed so `1500m` reads as
+/// `1.5 cores` instead of an unreadable four-digit millicore count.
 pub fn format_cpu_usage(millis: i64) -> String {
-    format!("{millis}m")
+    if millis >= 1000 {
+        let cores = millis as f64 / 1000.0;
+        let text = format!("{cores:.2}");
+        let text = text.trim_end_matches('0').trim_end_matches('.');
+        format!("{text} cores")
+    } else {
+        format!("{millis}m")
+    }
 }
 
 /// Table cells distinguish "not measured" from a real zero.
@@ -173,6 +181,33 @@ fn format_mem_cell(v: &Value) -> String {
     jint(v, "metrics.memory_mib")
         .map(format_mem)
         .unwrap_or_else(|| "—".into())
+}
+
+/// Sum of memory limits declared by the pod's containers, when every container
+/// that declares one uses a parseable quantity.
+fn pod_memory_limit_mib(v: &Value) -> Option<i64> {
+    let mut total = 0i64;
+    for container in jarr(v, "spec.containers") {
+        let Some(raw) = path_get(container, "resources.limits.memory").and_then(|value| value.as_str())
+        else {
+            continue;
+        };
+        total += crate::metrics::parse_memory_mib(raw)?;
+    }
+    (total > 0).then_some(total)
+}
+
+fn pod_memory_cell(v: &Value) -> String {
+    let Some(usage) = jint(v, "metrics.memory_mib") else {
+        return "—".into();
+    };
+    match pod_memory_limit_mib(v) {
+        Some(limit) => {
+            let percent = (usage as f64 / limit as f64 * 100.0).round() as i64;
+            format!("{} / {} ({percent}%)", format_mem(usage), format_mem(limit))
+        }
+        None => format_mem(usage),
+    }
 }
 
 fn net_rx(v: &Value) -> String {
@@ -321,7 +356,16 @@ fn pod_ready(v: &Value) -> String {
         .iter()
         .filter(|c| jbool(c, "ready").unwrap_or(false))
         .count();
-    format!("{ready}/{total}")
+    let percent = if total == 0 {
+        0
+    } else {
+        (ready as f64 / total as f64 * 100.0).round() as i64
+    };
+    format!("{ready}/{total} · {percent}%")
+}
+
+pub fn pod_restart_count(v: &Value) -> i64 {
+    pod_restarts(v)
 }
 
 fn pod_restarts(v: &Value) -> i64 {
@@ -381,6 +425,64 @@ fn ingress_class(v: &Value) -> String {
         .to_string()
 }
 
+fn ingress_hosts(v: &Value) -> String {
+    let hosts: Vec<String> = jarr(v, "spec.rules")
+        .iter()
+        .filter_map(|rule| jstr(rule, "host").map(str::to_string))
+        .collect();
+    if hosts.is_empty() {
+        "—".into()
+    } else {
+        hosts.join(", ")
+    }
+}
+
+fn ingress_address(v: &Value) -> String {
+    let addresses: Vec<String> = jarr(v, "status.loadBalancer.ingress")
+        .iter()
+        .filter_map(|entry| {
+            jstr(entry, "ip")
+                .or_else(|| jstr(entry, "hostname"))
+                .map(str::to_string)
+        })
+        .collect();
+    if addresses.is_empty() {
+        "—".into()
+    } else {
+        addresses.join(", ")
+    }
+}
+
+fn endpoint_addresses(v: &Value) -> String {
+    jarr(v, "endpoints")
+        .iter()
+        .map(|endpoint| jarr(endpoint, "addresses").len())
+        .sum::<usize>()
+        .to_string()
+}
+
+fn endpoint_ports(v: &Value) -> String {
+    let mut ports: Vec<String> = jarr(v, "ports")
+        .iter()
+        .filter_map(|port| {
+            let number = jint(port, "port").map(|p| p.to_string());
+            let name = jstr(port, "name").filter(|n| !n.is_empty()).map(str::to_string);
+            match (name, number) {
+                (Some(name), Some(number)) => Some(format!("{name}:{number}")),
+                (None, Some(number)) => Some(number),
+                _ => None,
+            }
+        })
+        .collect();
+    ports.sort();
+    ports.dedup();
+    if ports.is_empty() {
+        "—".into()
+    } else {
+        ports.join(", ")
+    }
+}
+
 fn pod_node(v: &Value) -> String {
     jstr(v, "spec.nodeName").unwrap_or("—").to_string()
 }
@@ -405,40 +507,6 @@ fn svc_ports(v: &Value) -> String {
     } else {
         ports.join(", ")
     }
-}
-
-fn endpoint_slice_ports(v: &Value) -> String {
-    let ports: Vec<String> = crate::ports::endpoint_slice_ports(v)
-        .iter()
-        .map(crate::ports::ListenerPort::compact)
-        .collect();
-    if ports.is_empty() {
-        "—".into()
-    } else {
-        ports.join(", ")
-    }
-}
-
-fn endpoint_slice_addresses(v: &Value) -> String {
-    let mut addresses = Vec::new();
-    for endpoint in jarr(v, "endpoints") {
-        for address in jarr(endpoint, "addresses") {
-            if let Some(address) = address.as_str() {
-                if !addresses.iter().any(|existing| existing == address) {
-                    addresses.push(address.to_string());
-                }
-            }
-        }
-    }
-    if addresses.is_empty() {
-        "—".into()
-    } else {
-        addresses.join(", ")
-    }
-}
-
-fn endpoint_slice_count(v: &Value) -> String {
-    jarr(v, "endpoints").len().to_string()
 }
 
 fn node_status(v: &Value) -> String {
@@ -521,102 +589,125 @@ fn int_field(v: &Value, path: &str) -> String {
 }
 
 static POD_COLUMNS: &[Column] = &[
-    Column::text("Name", 150.0, name),
-    Column::text("Namespace", 92.0, namespace),
-    Column::text("Ready", 60.0, pod_ready),
-    Column::text("Status", 100.0, pod_status),
-    Column::numeric("Restarts", 60.0, |v| pod_restarts(v).to_string(), pod_restarts),
-    Column::numeric("CPU", 60.0, format_cpu_cell, pod_cpu),
-    Column::numeric("Memory", 68.0, format_mem_cell, pod_mem),
-    Column::numeric("Net In", 68.0, net_rx, |v| {
+    Column::text("Name", 220.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Ready", 110.0, pod_ready),
+    Column::text("Status", 130.0, pod_status),
+    Column::numeric("Restarts", 72.0, |v| pod_restarts(v).to_string(), pod_restarts),
+    Column::numeric("CPU", 96.0, format_cpu_cell, pod_cpu),
+    Column::numeric("Memory", 180.0, pod_memory_cell, pod_mem),
+    Column::numeric("Net In", 92.0, net_rx, |v| {
         jint(v, "metrics.network_rx_bps").unwrap_or(0)
     }),
-    Column::numeric("Net Out", 68.0, net_tx, |v| {
+    Column::numeric("Net Out", 92.0, net_tx, |v| {
         jint(v, "metrics.network_tx_bps").unwrap_or(0)
     }),
-    Column::text("Ports", 82.0, pod_ports),
-    Column::text("Node", 104.0, pod_node),
-    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
+    Column::text("Ports", 160.0, pod_ports),
+    Column::text("Node", 128.0, pod_node),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
 static DEPLOYMENT_COLUMNS: &[Column] = &[
-    Column::text("Name", 150.0, name),
-    Column::text("Namespace", 92.0, namespace),
-    Column::text("Ready", 60.0, deployment_ready),
-    Column::numeric("Up-to-date", 72.0, |v| {
+    Column::text("Name", 220.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Ready", 80.0, deployment_ready),
+    Column::numeric("Up-to-date", 84.0, |v| {
         int_field(v, "status.updatedReplicas")
     }, |v| jint(v, "status.updatedReplicas").unwrap_or(0)),
-    Column::numeric("Available", 72.0, |v| {
+    Column::numeric("Available", 84.0, |v| {
         int_field(v, "status.availableReplicas")
     }, |v| jint(v, "status.availableReplicas").unwrap_or(0)),
-    Column::text("Image", 150.0, |v| {
+    Column::text("Image", 200.0, |v| {
         jstr(v, "spec.template.spec.containers.0.image")
             .unwrap_or("—")
             .to_string()
     }),
-    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
 static INGRESS_COLUMNS: &[Column] = &[
-    Column::text("Name", 156.0, name),
-    Column::text("Namespace", 92.0, namespace),
-    Column::text("Class", 104.0, ingress_class),
-    Column::text("Status", 96.0, simple_status),
-    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
+    Column::text("Name", 260.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Class", 140.0, ingress_class),
+    Column::text("Hosts", 220.0, ingress_hosts),
+    Column::text("Address", 180.0, ingress_address),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static DAEMONSET_COLUMNS: &[Column] = &[
+    Column::text("Name", 220.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Ready", 80.0, |v| {
+        let ready = jint(v, "status.numberReady").unwrap_or(0);
+        let desired = jint(v, "status.desiredNumberScheduled").unwrap_or(0);
+        format!("{ready}/{desired}")
+    }),
+    Column::numeric("Up-to-date", 84.0, |v| {
+        int_field(v, "status.updatedNumberScheduled")
+    }, |v| jint(v, "status.updatedNumberScheduled").unwrap_or(0)),
+    Column::numeric("Available", 84.0, |v| {
+        int_field(v, "status.numberAvailable")
+    }, |v| jint(v, "status.numberAvailable").unwrap_or(0)),
+    Column::text("Image", 200.0, |v| {
+        jstr(v, "spec.template.spec.containers.0.image")
+            .unwrap_or("—")
+            .to_string()
+    }),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
 static SERVICE_COLUMNS: &[Column] = &[
-    Column::text("Name", 150.0, name),
-    Column::text("Namespace", 92.0, namespace),
-    Column::text("Type", 84.0, svc_type),
-    Column::text("Cluster IP", 104.0, |v| {
+    Column::text("Name", 220.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Type", 100.0, svc_type),
+    Column::text("Cluster IP", 120.0, |v| {
         jstr(v, "spec.clusterIP").unwrap_or("—").to_string()
     }),
-    Column::text("Ports", 82.0, svc_ports),
-    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
+    Column::text("Ports", 110.0, svc_ports),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
 static NODE_COLUMNS: &[Column] = &[
-    Column::text("Name", 150.0, name),
-    Column::text("Status", 88.0, node_status),
-    Column::text("Roles", 100.0, node_roles),
-    Column::text("Version", 96.0, |v| {
+    Column::text("Name", 240.0, name),
+    Column::text("Status", 100.0, node_status),
+    Column::text("Roles", 120.0, node_roles),
+    Column::text("Version", 120.0, |v| {
         jstr(v, "status.nodeInfo.kubeletVersion")
             .unwrap_or("—")
             .to_string()
     }),
-    Column::text("Kernel", 104.0, |v| {
+    Column::text("Kernel", 130.0, |v| {
         jstr(v, "status.nodeInfo.kernelVersion")
             .unwrap_or("—")
             .to_string()
     }),
-    Column::numeric("CPU", 60.0, format_cpu_cell, pod_cpu),
-    Column::numeric("Memory", 68.0, format_mem_cell, pod_mem),
-    Column::numeric("Net In", 68.0, net_rx, |v| {
+    Column::numeric("CPU", 72.0, format_cpu_cell, pod_cpu),
+    Column::numeric("Memory", 84.0, format_mem_cell, pod_mem),
+    Column::numeric("Net In", 92.0, net_rx, |v| {
         jint(v, "metrics.network_rx_bps").unwrap_or(0)
     }),
-    Column::numeric("Net Out", 68.0, net_tx, |v| {
+    Column::numeric("Net Out", 92.0, net_tx, |v| {
         jint(v, "metrics.network_tx_bps").unwrap_or(0)
     }),
-    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
 static EVENT_COLUMNS: &[Column] = &[
     Column::text("Type", 90.0, |v| {
         jstr(v, "type").unwrap_or("Normal").to_string()
     }),
-    Column::text("Reason", 100.0, |v| {
+    Column::text("Reason", 130.0, |v| {
         jstr(v, "reason").unwrap_or("—").to_string()
     }),
-    Column::text("Object", 140.0, |v| {
+    Column::text("Object", 180.0, |v| {
         let kind = jstr(v, "involvedObject.kind").unwrap_or("");
         let name = jstr(v, "involvedObject.name").unwrap_or("");
         format!("{kind}/{name}")
     }),
-    Column::text("Message", 260.0, |v| {
+    Column::text("Message", 380.0, |v| {
         jstr(v, "message").unwrap_or("").to_string()
     }),
-    Column::numeric("Age", 52.0, |v| {
+    Column::numeric("Age", 60.0, |v| {
         let last = jstr(v, "lastTimestamp")
             .or_else(|| jstr(v, "eventTime"))
             .and_then(parse_rfc3339)
@@ -630,9 +721,9 @@ static EVENT_COLUMNS: &[Column] = &[
 ];
 
 static CONFIG_COLUMNS: &[Column] = &[
-    Column::text("Name", 156.0, name),
-    Column::text("Namespace", 92.0, namespace),
-    Column::numeric("Keys", 52.0, |v| {
+    Column::text("Name", 300.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::numeric("Keys", 56.0, |v| {
         v.get("data")
             .and_then(|d| d.as_object())
             .map(|m| m.len().to_string())
@@ -643,74 +734,181 @@ static CONFIG_COLUMNS: &[Column] = &[
             .map(|m| m.len() as i64)
             .unwrap_or(0)
     }),
-    Column::text("Type", 104.0, |v| {
+    Column::text("Type", 160.0, |v| {
         jstr(v, "type").unwrap_or("Opaque").to_string()
     }),
-    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
 static PVC_COLUMNS: &[Column] = &[
-    Column::text("Name", 150.0, name),
-    Column::text("Namespace", 92.0, namespace),
-    Column::text("Status", 88.0, simple_status),
-    Column::text("Capacity", 80.0, |v| {
+    Column::text("Name", 220.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Status", 110.0, simple_status),
+    Column::text("Capacity", 90.0, |v| {
         jstr(v, "status.capacity.storage").unwrap_or("—").to_string()
     }),
-    Column::text("Class", 88.0, |v| {
+    Column::text("Class", 110.0, |v| {
         jstr(v, "spec.storageClassName").unwrap_or("—").to_string()
     }),
-    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
-];
-
-static ENDPOINT_SLICE_COLUMNS: &[Column] = &[
-    Column::text("Name", 150.0, name),
-    Column::text("Namespace", 92.0, namespace),
-    Column::text("Addresses", 176.0, endpoint_slice_addresses),
-    Column::text("Ports", 96.0, endpoint_slice_ports),
-    Column::numeric("Endpoints", 68.0, endpoint_slice_count, |v| {
-        jarr(v, "endpoints").len() as i64
-    }),
-    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
 static GENERIC_COLUMNS: &[Column] = &[
-    Column::text("Name", 156.0, name),
-    Column::text("Namespace", 92.0, namespace),
-    Column::text("Status", 96.0, simple_status),
-    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
+    Column::text("Name", 300.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static ENDPOINTSLICE_COLUMNS: &[Column] = &[
+    Column::text("Name", 260.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::numeric("Addresses", 96.0, endpoint_addresses, |v| {
+        jarr(v, "endpoints")
+            .iter()
+            .map(|e| jarr(e, "addresses").len() as i64)
+            .sum()
+    }),
+    Column::text("Ports", 160.0, endpoint_ports),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static STORAGECLASS_COLUMNS: &[Column] = &[
+    Column::text("Name", 240.0, name),
+    Column::text("Provisioner", 240.0, |v| {
+        jstr(v, "provisioner").unwrap_or("—").to_string()
+    }),
+    Column::text("Reclaim Policy", 130.0, |v| {
+        jstr(v, "reclaimPolicy").unwrap_or("Delete").to_string()
+    }),
+    Column::text("Volume Binding Mode", 160.0, |v| {
+        jstr(v, "volumeBindingMode").unwrap_or("Immediate").to_string()
+    }),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static SERVICE_ACCOUNT_COLUMNS: &[Column] = &[
+    Column::text("Name", 280.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::numeric("Secrets", 72.0, |v| {
+        jarr(v, "secrets").len().to_string()
+    }, |v| jarr(v, "secrets").len() as i64),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static ROLE_COLUMNS: &[Column] = &[
+    Column::text("Name", 260.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::numeric("Rules", 72.0, |v| {
+        jarr(v, "rules").len().to_string()
+    }, |v| jarr(v, "rules").len() as i64),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static ROLE_BINDING_COLUMNS: &[Column] = &[
+    Column::text("Name", 260.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Role", 220.0, |v| {
+        let kind = jstr(v, "roleRef.kind").unwrap_or("");
+        let name = jstr(v, "roleRef.name").unwrap_or("");
+        if kind.is_empty() {
+            name.to_string()
+        } else {
+            format!("{kind}/{name}")
+        }
+    }),
+    Column::numeric("Subjects", 72.0, |v| {
+        jarr(v, "subjects").len().to_string()
+    }, |v| jarr(v, "subjects").len() as i64),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static HPA_COLUMNS: &[Column] = &[
+    Column::text("Name", 220.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Reference", 200.0, |v| {
+        let kind = jstr(v, "spec.scaleTargetRef.kind").unwrap_or("");
+        let name = jstr(v, "spec.scaleTargetRef.name").unwrap_or("");
+        if kind.is_empty() {
+            "—".into()
+        } else {
+            format!("{kind}/{name}")
+        }
+    }),
+    Column::numeric("Current", 72.0, |v| {
+        int_field(v, "status.currentReplicas")
+    }, |v| jint(v, "status.currentReplicas").unwrap_or(0)),
+    Column::numeric("Min", 56.0, |v| jint(v, "spec.minReplicas").unwrap_or(1).to_string(),
+        |v| jint(v, "spec.minReplicas").unwrap_or(1)),
+    Column::numeric("Max", 56.0, |v| int_field(v, "spec.maxReplicas"),
+        |v| jint(v, "spec.maxReplicas").unwrap_or(0)),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static NAMESPACE_COLUMNS: &[Column] = &[
+    Column::text("Name", 280.0, name),
+    Column::text("Status", 100.0, simple_status),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+static PV_COLUMNS: &[Column] = &[
+    Column::text("Name", 240.0, name),
+    Column::text("Status", 100.0, simple_status),
+    Column::text("Capacity", 90.0, |v| {
+        jstr(v, "spec.capacity.storage").unwrap_or("—").to_string()
+    }),
+    Column::text("Reclaim Policy", 120.0, |v| {
+        jstr(v, "spec.persistentVolumeReclaimPolicy")
+            .unwrap_or("—")
+            .to_string()
+    }),
+    Column::text("Claim", 180.0, |v| {
+        let name = jstr(v, "spec.claimRef.name").unwrap_or("");
+        let ns = jstr(v, "spec.claimRef.namespace").unwrap_or("");
+        if name.is_empty() {
+            "—".into()
+        } else if ns.is_empty() {
+            name.to_string()
+        } else {
+            format!("{ns}/{name}")
+        }
+    }),
+    Column::text("Class", 140.0, |v| {
+        jstr(v, "spec.storageClassName").unwrap_or("—").to_string()
+    }),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
 /// A Job's status is its completion counts, not a `status.phase` it never has.
 static JOB_COLUMNS: &[Column] = &[
-    Column::text("Name", 156.0, name),
-    Column::text("Namespace", 92.0, namespace),
+    Column::text("Name", 260.0, name),
+    Column::text("Namespace", 120.0, namespace),
     Column::text("Status", 100.0, job_status),
-    Column::text("Completions", 80.0, |v| {
+    Column::text("Completions", 100.0, |v| {
         let done = jint(v, "status.succeeded").unwrap_or(0);
         match jint(v, "spec.completions") {
             Some(total) => format!("{done}/{total}"),
             None => done.to_string(),
         }
     }),
-    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
 /// A CronJob has no run of its own; what matters is when it runs and whether it
 /// is paused.
 static CRONJOB_COLUMNS: &[Column] = &[
-    Column::text("Name", 150.0, name),
-    Column::text("Namespace", 92.0, namespace),
-    Column::text("Schedule", 100.0, |v| {
+    Column::text("Name", 240.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Schedule", 120.0, |v| {
         jstr(v, "spec.schedule").unwrap_or("—").to_string()
     }),
-    Column::text("Status", 88.0, cronjob_status),
-    Column::text("Last schedule", 104.0, |v| {
+    Column::text("Status", 90.0, cronjob_status),
+    Column::text("Last schedule", 120.0, |v| {
         jstr(v, "status.lastScheduleTime")
             .and_then(parse_rfc3339)
             .map(|at| format!("{} ago", format_age(now_secs() - at)))
             .unwrap_or_else(|| "—".to_string())
     }),
-    Column::numeric("Age", 52.0, age, |v| -created_key(v)),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
 /// The kinds Cairn ships first-class support for. Anything else is rendered
@@ -745,7 +943,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "apps/v1",
         namespaced: true,
         category: Category::Workloads,
-        columns: DEPLOYMENT_COLUMNS,
+        columns: DAEMONSET_COLUMNS,
         summary: "One pod per node, for node-level agents",
     },
     KindInfo {
@@ -793,7 +991,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "discovery.k8s.io/v1",
         namespaced: true,
         category: Category::Network,
-        columns: ENDPOINT_SLICE_COLUMNS,
+        columns: ENDPOINTSLICE_COLUMNS,
         summary: "The addresses behind a service",
     },
     KindInfo {
@@ -825,7 +1023,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "v1",
         namespaced: false,
         category: Category::Storage,
-        columns: PVC_COLUMNS,
+        columns: PV_COLUMNS,
         summary: "Cluster storage, bound to a claim",
     },
     KindInfo {
@@ -833,7 +1031,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "storage.k8s.io/v1",
         namespaced: false,
         category: Category::Storage,
-        columns: GENERIC_COLUMNS,
+        columns: STORAGECLASS_COLUMNS,
         summary: "How volumes are provisioned",
     },
     KindInfo {
@@ -841,7 +1039,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "v1",
         namespaced: true,
         category: Category::Access,
-        columns: GENERIC_COLUMNS,
+        columns: SERVICE_ACCOUNT_COLUMNS,
         summary: "An identity for processes in pods",
     },
     KindInfo {
@@ -849,7 +1047,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "rbac.authorization.k8s.io/v1",
         namespaced: true,
         category: Category::Access,
-        columns: GENERIC_COLUMNS,
+        columns: ROLE_COLUMNS,
         summary: "Permissions within a namespace",
     },
     KindInfo {
@@ -857,7 +1055,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "rbac.authorization.k8s.io/v1",
         namespaced: false,
         category: Category::Access,
-        columns: GENERIC_COLUMNS,
+        columns: ROLE_COLUMNS,
         summary: "Permissions across the cluster",
     },
     KindInfo {
@@ -865,7 +1063,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "rbac.authorization.k8s.io/v1",
         namespaced: true,
         category: Category::Access,
-        columns: GENERIC_COLUMNS,
+        columns: ROLE_BINDING_COLUMNS,
         summary: "Binds a role to subjects",
     },
     KindInfo {
@@ -881,7 +1079,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "v1",
         namespaced: false,
         category: Category::Cluster,
-        columns: GENERIC_COLUMNS,
+        columns: NAMESPACE_COLUMNS,
         summary: "A partition of the cluster",
     },
     KindInfo {
@@ -897,7 +1095,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "autoscaling/v2",
         namespaced: true,
         category: Category::Cluster,
-        columns: GENERIC_COLUMNS,
+        columns: HPA_COLUMNS,
         summary: "Scale workloads on load",
     },
 ];
@@ -1093,16 +1291,29 @@ mod display_tests {
     use serde_json::json;
 
     #[test]
-    fn cpu_usage_is_expressed_in_millicores_at_every_scale() {
+    fn cpu_usage_switches_to_cores_above_one_core() {
         assert_eq!(format_cpu_usage(0), "0m");
         assert_eq!(format_cpu_usage(250), "250m");
-        assert_eq!(format_cpu_usage(1500), "1500m");
+        assert_eq!(format_cpu_usage(1500), "1.5 cores");
+        assert_eq!(format_cpu_usage(2000), "2 cores");
+    }
+
+    #[test]
+    fn pod_memory_shows_usage_against_limit() {
+        let pod = json!({
+            "spec": { "containers": [ { "resources": { "limits": { "memory": "1Gi" } } } ] },
+            "metrics": { "memory_mib": 256 }
+        });
+        assert_eq!(pod_memory_cell(&pod), "256 MiB / 1.0 GiB (25%)");
+        let no_limit = json!({ "metrics": { "memory_mib": 256 }, "spec": { "containers": [] } });
+        assert_eq!(pod_memory_cell(&no_limit), "256 MiB");
     }
 
     #[test]
     fn missing_metrics_are_a_dash_not_zero() {
         assert_eq!(format_cpu_cell(&json!({})), "—");
         assert_eq!(format_mem_cell(&json!({})), "—");
+        assert_eq!(pod_memory_cell(&json!({})), "—");
         assert_eq!(net_rx(&json!({})), "—");
         assert_eq!(net_tx(&json!({})), "—");
     }

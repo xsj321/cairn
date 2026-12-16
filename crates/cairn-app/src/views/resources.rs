@@ -1,17 +1,18 @@
 //! The resource list: the pane you spend the day in.
+use cairn_ui::theme::px;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cairn_core::Context as CoreContext;
-use cairn_kube::object::{Resource, columns_for};
+use cairn_kube::object::{Resource, columns_for, pod_restart_count};
 use cairn_kube::{ClusterHandle, Store};
-use cairn_ui::theme::{FONT_MONO, ROW_HEIGHT, palette};
+use cairn_ui::theme::{FONT_MONO, Palette, ROW_HEIGHT, palette};
 use cairn_ui::widget::table::{Cell, Row, TableColumn, data_table};
-use cairn_ui::widget::{TextBox, badge, empty, icon, icon_button};
+use cairn_ui::widget::{TextBox, badge, empty, icon_button};
 use gpui_kit::{
-    AnyElement, App, Entity, MouseButton, Render, SharedString, UniformListScrollHandle,
-    WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, ClipboardItem, Entity, Modifiers, MouseButton, Pixels, Point, Render,
+    SharedString, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 use gpui_kit::assets::IconName;
 
@@ -25,7 +26,12 @@ pub struct ResourceListView {
     core: CoreContext,
     kind: &'static str,
     filter: Entity<TextBox>,
-    selected: Option<String>,
+    /// Every row selected in this view: click selects one, ctrl/cmd toggles,
+    /// shift extends from the anchor, and right-click opens the context menu.
+    multi_selected: BTreeSet<String>,
+    selection_anchor: Option<usize>,
+    /// Window-space position and row UID for the open context menu.
+    context_menu: Option<(Point<Pixels>, String)>,
     /// Sorted column, by title: the visible subset changes without invalidating
     /// the sort, and hiding the sorted column simply drops it.
     sort: Option<(String, bool)>,
@@ -39,13 +45,12 @@ pub struct ResourceListView {
     /// Titles the operator hid for this kind. Mirrors the persisted preference
     /// and is reloaded only when the pane is constructed.
     hidden: BTreeSet<String>,
-    /// Operator-resized shares of the list width, keyed by column title. Empty
-    /// means built-in default proportions which fill the available width.
-    fractions: BTreeMap<String, f32>,
-    /// Widths drawn on the last frame, used when the first drag materialises
-    /// the default proportions without moving any other column.
-    last_rendered: Vec<(String, f32)>,
+    /// Operator-resized widths, keyed by column title.
+    widths: BTreeMap<String, f32>,
     columns_open: bool,
+    /// Pod network columns are only offered when at least one row has a
+    /// measured network rate; otherwise they would be a column of dashes.
+    show_net: bool,
 }
 
 impl ResourceListView {
@@ -57,20 +62,23 @@ impl ResourceListView {
     ) -> ResourceListView {
         let filter = cx.new(|cx| TextBox::new("Filter by name, namespace, label", cx));
         let hidden = prefs::hidden_columns(kind);
-        let fractions = prefs::column_fractions(kind);
+        let widths = prefs::column_widths(kind);
         let weak = cx.entity().downgrade();
         filter.update(cx, |text_box, _| {
             text_box.set_on_change(Box::new(move |_, _, cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
             }));
         });
-        let columns = Arc::new(table_columns(kind, &hidden));
+        let show_net = kind != "Pod";
+        let columns = Arc::new(table_columns(kind, &hidden, &widths, show_net));
         let view = ResourceListView {
             workbench,
             core,
             kind,
             filter,
-            selected: None,
+            multi_selected: BTreeSet::new(),
+            selection_anchor: None,
+            context_menu: None,
             sort: None,
             scroll: UniformListScrollHandle::new(),
             cache_version: u64::MAX,
@@ -80,11 +88,11 @@ impl ResourceListView {
             rows: Arc::new(Vec::new()),
             columns,
             hidden,
-            fractions,
-            last_rendered: Vec::new(),
+            widths,
             // Debug hook: draw the column menu open, so screenshots and the
             // demo script can show it without synthesising a click.
             columns_open: std::env::var("CAIRN_COLUMNS").is_ok_and(|value| value == "1"),
+            show_net,
         };
         // A table that only re-renders when its parent happens to repaint can
         // show the snapshot it saw first for minutes. Polling the version is
@@ -128,7 +136,12 @@ impl ResourceListView {
         if hidden && self.sort.as_ref().map(|(sorted, _)| sorted == title).unwrap_or(false) {
             self.sort = None;
         }
-        self.columns = Arc::new(table_columns(self.kind, &self.hidden));
+        self.columns = Arc::new(table_columns(
+            self.kind,
+            &self.hidden,
+            &self.widths,
+            self.show_net,
+        ));
         // Cells are rebuilt against the new column set on the next frame.
         self.cache_version = u64::MAX;
         cx.notify();
@@ -141,40 +154,268 @@ impl ResourceListView {
         index: usize,
         width: f32,
         commit: bool,
-        available: f32,
         cx: &mut gpui_kit::Context<Self>,
     ) {
         let Some(title) = self.columns.get(index).map(|c| c.title.to_string()) else {
             return;
         };
-        let available = available.max(1.0);
-        // First drag in a kind: freeze every rendered column as its own share
-        // of the available width. From here on changing one share moves only
-        // that column; a later window resize scales every share together.
-        let needs_freeze = self
-            .last_rendered
-            .iter()
-            .any(|(name, _)| !self.fractions.contains_key(name));
-        if needs_freeze {
-            for (name, rendered) in &self.last_rendered {
-                self.fractions
-                    .entry(name.clone())
-                    .or_insert_with(|| (rendered / available).clamp(0.02, 0.9));
-            }
+        if title.is_empty() {
+            return;
         }
-        let fraction = (width.max(48.0) / available).clamp(0.02, 0.9);
-        self.fractions.insert(title.clone(), fraction);
-        if let Some(rendered) = self
-            .last_rendered
-            .iter_mut()
-            .find(|(name, _)| name == &title)
-        {
-            rendered.1 = width.max(48.0);
-        }
+        let width = width.clamp(48.0, 560.0);
         if commit {
-            prefs::set_column_fractions(self.kind, &self.fractions);
+            prefs::set_column_width(self.kind, &title, width);
+        }
+        self.widths.insert(title, width);
+        self.columns = Arc::new(table_columns(
+            self.kind,
+            &self.hidden,
+            &self.widths,
+            self.show_net,
+        ));
+        cx.notify();
+    }
+
+    fn toggle_row(&mut self, index: usize, modifiers: gpui_kit::Modifiers, cx: &mut gpui_kit::Context<Self>) {
+        let Some(uid) = self.items.get(index).map(|item| item.uid.clone()) else {
+            return;
+        };
+        if modifiers.shift {
+            if let Some(anchor) = self.selection_anchor {
+                let (low, high) = if anchor <= index {
+                    (anchor, index)
+                } else {
+                    (index, anchor)
+                };
+                self.multi_selected = self
+                    .items
+                    .iter()
+                    .take(high + 1)
+                    .skip(low)
+                    .map(|item| item.uid.clone())
+                    .collect();
+            } else {
+                self.multi_selected = BTreeSet::from([uid]);
+                self.selection_anchor = Some(index);
+            }
+        } else if modifiers.control || modifiers.platform {
+            if !self.multi_selected.remove(&uid) {
+                self.multi_selected.insert(uid);
+            }
+            self.selection_anchor = Some(index);
+        } else {
+            self.multi_selected = BTreeSet::from([uid]);
+            self.selection_anchor = Some(index);
+        }
+        self.context_menu = None;
+        self.cache_version = u64::MAX;
+        cx.notify();
+    }
+
+    /// Toggle a row's checkbox. Unlike a plain row click, a checkbox click
+    /// always adds or removes that row from the selection without needing a
+    /// modifier key; Shift extends a range from the last toggled row.
+    fn toggle_check(
+        &mut self,
+        index: usize,
+        modifiers: Modifiers,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let Some(uid) = self.items.get(index).map(|item| item.uid.clone()) else {
+            return;
+        };
+        if modifiers.shift {
+            if let Some(anchor) = self.selection_anchor {
+                let (low, high) = if anchor <= index {
+                    (anchor, index)
+                } else {
+                    (index, anchor)
+                };
+                for item in self.items.iter().take(high + 1).skip(low) {
+                    self.multi_selected.insert(item.uid.clone());
+                }
+            } else {
+                self.multi_selected.insert(uid);
+                self.selection_anchor = Some(index);
+            }
+        } else if !self.multi_selected.remove(&uid) {
+            self.multi_selected.insert(uid);
+            self.selection_anchor = Some(index);
+        } else {
+            self.selection_anchor = Some(index);
+        }
+        self.context_menu = None;
+        self.cache_version = u64::MAX;
+        cx.notify();
+    }
+
+    fn open_row(&mut self, index: usize, cx: &mut gpui_kit::Context<Self>) {
+        let Some(uid) = self.items.get(index).map(|item| item.uid.clone()) else {
+            return;
+        };
+        self.context_menu = None;
+        let workbench = self.workbench.clone();
+        let _ = workbench.update(cx, |wb, cx| wb.select(Some(uid), cx));
+        cx.notify();
+    }
+
+    fn open_context_menu(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let Some(uid) = self.items.get(index).map(|item| item.uid.clone()) else {
+            return;
+        };
+        if !self.multi_selected.contains(&uid) {
+            self.multi_selected = BTreeSet::from([uid.clone()]);
+            self.selection_anchor = Some(index);
+            self.cache_version = u64::MAX;
+        }
+        self.context_menu = Some((position, uid));
+        cx.notify();
+    }
+
+    fn clear_selection(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        self.multi_selected.clear();
+        self.selection_anchor = None;
+        self.context_menu = None;
+        self.cache_version = u64::MAX;
+        cx.notify();
+    }
+
+    fn copy_selection(&mut self, uids: bool, cx: &mut gpui_kit::Context<Self>) {
+        let selected: Vec<&Resource> = self
+            .items
+            .iter()
+            .filter(|item| self.multi_selected.contains(&item.uid))
+            .collect();
+        let text = if uids {
+            selected
+                .iter()
+                .map(|item| item.uid.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            selected
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
         cx.notify();
+    }
+
+    fn selected_paths(&self) -> Vec<(String, String)> {
+        self.items
+            .iter()
+            .filter(|item| self.multi_selected.contains(&item.uid))
+            .filter_map(|item| {
+                let api = cairn_kube::api::api_for(item.kind)?;
+                Some((
+                    item.uid.clone(),
+                    format!("{}/{}", api.path(item.namespace.as_deref()), item.name),
+                ))
+            })
+            .collect()
+    }
+
+    fn batch_delete(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let Some(cluster) = self.cluster(cx) else {
+            return;
+        };
+        let store = cluster.store();
+        let client = cluster.client();
+        let paths = self.selected_paths();
+        let weak = cx.entity().downgrade();
+        let uids: Vec<String> = paths.iter().map(|(uid, _)| uid.clone()).collect();
+        if let Some(client) = client {
+            cx.spawn(async move |_, cx| {
+                let removed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut removed = Vec::new();
+                        for (uid, path) in paths {
+                            if client.delete(&path).is_ok() {
+                                removed.push(uid);
+                            }
+                        }
+                        removed
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    for uid in removed {
+                        store.remove(&uid);
+                        this.multi_selected.remove(&uid);
+                    }
+                    this.cache_version = u64::MAX;
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            for uid in uids {
+                store.remove(&uid);
+                self.multi_selected.remove(&uid);
+            }
+            self.cache_version = u64::MAX;
+            cx.notify();
+        }
+    }
+
+    fn batch_restart(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let Some(cluster) = self.cluster(cx) else {
+            return;
+        };
+        let client = cluster.client();
+        let items: Vec<Resource> = self
+            .items
+            .iter()
+            .filter(|item| {
+                self.multi_selected.contains(&item.uid) && item.kind == "Deployment"
+            })
+            .cloned()
+            .collect();
+        let Some(client) = client else {
+            return;
+        };
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    let stamp = format!(
+                        "{}-{}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0)
+                    );
+                    for item in items {
+                        let Some(api) = cairn_kube::api::api_for(item.kind) else {
+                            continue;
+                        };
+                        let path = format!(
+                            "{}/{}",
+                            api.path(item.namespace.as_deref()),
+                            item.name
+                        );
+                        let patch = serde_json::json!({
+                            "spec": { "template": { "metadata": { "annotations": {
+                                "kubectl.kubernetes.io/restartedAt": stamp
+                            } } } }
+                        });
+                        let _ = client.merge_patch(&path, &patch);
+                    }
+                })
+                .await;
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     fn columns_panel(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
@@ -186,7 +427,9 @@ impl ResourceListView {
             .enumerate()
             .map(|(index, column)| {
                 let title = column.title;
-                let visible = index == 0 || !self.hidden.contains(title);
+                let is_net = self.kind == "Pod" && title.starts_with("Net ");
+                let unavailable = is_net && !self.show_net;
+                let visible = index == 0 || (!self.hidden.contains(title) && !unavailable);
                 let pinned = index == 0;
                 let narrow = weak.clone();
                 div()
@@ -197,7 +440,7 @@ impl ResourceListView {
                     .h(px(26.0))
                     .px(px(6.0))
                     .rounded(px(4.0))
-                    .when(!pinned, |el| {
+                    .when(!pinned && !unavailable, |el| {
                         el.cursor_pointer()
                             .hover(|style| style.bg(p.hover))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -237,6 +480,14 @@ impl ResourceListView {
                                 .child("pinned"),
                         )
                     })
+                    .when(unavailable, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(p.text_faint)
+                                .child("no metrics"),
+                        )
+                    })
                     .into_any_element()
             })
             .collect();
@@ -247,6 +498,7 @@ impl ResourceListView {
 
         div()
             .id("columns-panel")
+            .occlude()
             .absolute()
             // Below the toolbar and the table header: a dropdown that covers the
             // header makes the columns it is describing impossible to compare.
@@ -292,9 +544,13 @@ impl ResourceListView {
                             let _ = weak_reset.update(cx, |this, cx| {
                                 prefs::reset_columns(this.kind);
                                 this.hidden.clear();
-                                this.fractions.clear();
-                                this.columns =
-                                    Arc::new(table_columns(this.kind, &this.hidden));
+                                this.widths.clear();
+                                this.columns = Arc::new(table_columns(
+                                    this.kind,
+                                    &this.hidden,
+                                    &this.widths,
+                                    this.show_net,
+                                ));
                                 this.cache_version = u64::MAX;
                                 cx.notify();
                             });
@@ -316,7 +572,13 @@ impl ResourceListView {
             .unwrap_or_default()
     }
 
-    fn rebuild(&mut self, store: &Store, namespaces: Vec<String>, query: String) {
+    fn rebuild(
+        &mut self,
+        store: &Store,
+        namespaces: Vec<String>,
+        query: String,
+        p: &Palette,
+    ) {
         let version = store.version();
         let selected: std::collections::BTreeSet<&str> =
             namespaces.iter().map(String::as_str).collect();
@@ -349,11 +611,30 @@ impl ResourceListView {
             });
         }
 
+        let show_net = self.kind != "Pod"
+            || items.iter().any(|item| {
+                item.raw.pointer("/metrics/network_rx_bps").is_some()
+                    || item.raw.pointer("/metrics/network_tx_bps").is_some()
+            });
+        if show_net != self.show_net {
+            self.show_net = show_net;
+            self.columns = Arc::new(table_columns(
+                self.kind,
+                &self.hidden,
+                &self.widths,
+                self.show_net,
+            ));
+        }
+
         let all = columns_for(self.kind);
         let visible: Vec<&cairn_kube::object::Column> = all
             .iter()
             .enumerate()
-            .filter(|(index, column)| *index == 0 || !self.hidden.contains(column.title))
+            .filter(|(index, column)| {
+                *index == 0
+                    || (!self.hidden.contains(column.title)
+                        && (self.show_net || !column.title.starts_with("Net ")))
+            })
             .map(|(_, column)| column)
             .collect();
         if let Some((title, ascending)) = &self.sort {
@@ -369,183 +650,425 @@ impl ResourceListView {
                     if ascending { ord } else { ord.reverse() }
                 });
             }
+        } else if self.kind == "Pod" {
+            // The default order is risk-first: unhealthy pods come before
+            // healthy ones, then the most-restarted, then by name.
+            items.sort_by(|a, b| {
+                b.severity()
+                    .cmp(&a.severity())
+                    .then_with(|| {
+                        pod_restart_count(&b.raw).cmp(&pod_restart_count(&a.raw))
+                    })
+                    .then_with(|| a.name.cmp(&b.name))
+            });
         }
 
-        self.rows = Arc::new(
-            items
-                .iter()
-                .map(|item| {
-                    let cells = visible
-                        .iter()
-                        .map(|column| {
-                            let text = (column.get)(&item.raw);
-                            match column.title {
-                                "Status" => Cell::colored(text, macro_status_color(item.severity(), self.kind)),
-                                "Age" => Cell::new(text),
-                                _ => Cell::new(text),
+        let selected = &self.multi_selected;
+        let rows: Vec<Row> = items
+            .iter()
+            .map(|item| {
+                let checked = selected.contains(&item.uid);
+                let mut cells: Vec<Cell> = vec![Cell::colored(
+                    if checked { "✓" } else { "☐" },
+                    if checked { p.accent } else { p.text_faint },
+                )];
+                cells.extend(visible
+                    .iter()
+                    .map(|column| {
+                        let text = (column.get)(&item.raw);
+                        match column.title {
+                            "Status" => {
+                                let icon = status_icon(&text, item.severity(), self.kind);
+                                Cell::colored(text, p.severity(item.severity())).with_icon(icon)
                             }
-                        })
-                        .collect();
-                    Row::new(item.uid.clone(), cells)
-                })
-                .collect(),
-        );
+                            "Restarts" if self.kind == "Pod" => {
+                                let count = text.parse::<i64>().unwrap_or(0);
+                                if count > 0 {
+                                    let color = if count >= 5 { p.danger } else { p.warning };
+                                    Cell::colored(text, color).with_icon(IconName::TriangleAlert)
+                                } else {
+                                    Cell::new(text)
+                                }
+                            }
+                            "CPU" if self.kind == "Pod" => Cell::new(text).mono(),
+                            "Memory" if self.kind == "Pod" => Cell::new(text).mono(),
+                            _ => Cell::new(text),
+                        }
+                    }));
+                Row::new(item.uid.clone(), cells).selected(checked)
+            })
+            .collect();
+        self.rows = Arc::new(rows);
         self.items = Arc::new(items);
         self.cache_version = version;
         self.cache_namespace = namespaces;
         self.cache_query = query;
     }
+
+    fn batch_bar(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let count = self.multi_selected.len();
+        let weak_clear = cx.entity().downgrade();
+        let weak_names = cx.entity().downgrade();
+        let weak_uids = cx.entity().downgrade();
+        let weak_delete = cx.entity().downgrade();
+        let weak_restart = cx.entity().downgrade();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .h(px(32.0))
+            .px(px(12.0))
+            .flex_shrink_0()
+            .bg(p.accent_soft)
+            .border_b_1()
+            .border_color(p.accent.opacity(0.35))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .child(format!("{count} selected")),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("batch-delete")
+                    .px(px(8.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.danger.opacity(0.5))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(10.5))
+                    .text_color(p.danger)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_delete.update(cx, |this, cx| this.batch_delete(cx));
+                    })
+                    .child("Delete"),
+            )
+            .when(self.kind == "Deployment", |el| {
+                el.child(
+                    div()
+                        .id("batch-restart")
+                        .px(px(8.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(p.border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .text_size(px(10.5))
+                        .text_color(p.text_muted)
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = weak_restart.update(cx, |this, cx| this.batch_restart(cx));
+                        })
+                        .child("Restart"),
+                )
+            })
+            .child(
+                div()
+                    .id("batch-copy-names")
+                    .px(px(8.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_names.update(cx, |this, cx| this.copy_selection(false, cx));
+                    })
+                    .child("Copy names"),
+            )
+            .child(
+                div()
+                    .id("batch-copy-uids")
+                    .px(px(8.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_uids.update(cx, |this, cx| this.copy_selection(true, cx));
+                    })
+                    .child("Copy UIDs"),
+            )
+            .child(
+                div()
+                    .id("batch-clear")
+                    .px(px(8.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_clear.update(cx, |this, cx| this.clear_selection(cx));
+                    })
+                    .child("Clear"),
+            )
+            .into_any_element()
+    }
+
+    fn context_menu(&self, cx: &mut gpui_kit::Context<Self>) -> Option<AnyElement> {
+        let (position, uid) = self.context_menu.clone()?;
+        let p = palette(cx);
+        if !self.multi_selected.contains(&uid) {
+            return None;
+        }
+        let count = self.multi_selected.len();
+        let weak_copy = cx.entity().downgrade();
+        let weak_uids = cx.entity().downgrade();
+        let weak_clear = cx.entity().downgrade();
+        let weak_close = cx.entity().downgrade();
+        let weak_delete = cx.entity().downgrade();
+        let weak_restart = cx.entity().downgrade();
+        let item = self.items.iter().find(|item| item.uid == uid);
+        let detail_enabled = item.is_some();
+        let detail_weak = cx.entity().downgrade();
+        let detail_index = self.items.iter().position(|item| item.uid == uid);
+        let mut menu = div()
+            .id("resource-context-menu")
+            .occlude()
+            .w(px(196.0))
+            .p(px(4.0))
+            .rounded(px(8.0))
+            .bg(p.elevated)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.context_menu = None;
+                cx.notify();
+            }));
+        if detail_enabled {
+            menu = menu.child(
+                div()
+                    .id("context-open-detail")
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(11.5))
+                    .text_color(p.text)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = detail_weak.update(cx, |this, cx| {
+                            if let Some(index) = detail_index {
+                                this.open_row(index, cx);
+                            }
+                        });
+                    })
+                    .child("Open details"),
+            );
+        }
+        if count > 1 {
+            menu = menu.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(10.0))
+                    .text_color(p.text_faint)
+                    .child(format!("{count} rows selected")),
+            );
+        }
+        let menu = menu
+            .child(
+                div()
+                    .id("context-delete")
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(11.5))
+                    .text_color(p.danger)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_delete.update(cx, |this, cx| {
+                            this.context_menu = None;
+                            this.batch_delete(cx);
+                        });
+                    })
+                    .child("Delete selected"),
+            )
+            .when(self.kind == "Deployment", |el| {
+                el.child(
+                    div()
+                        .id("context-restart")
+                        .flex()
+                        .items_center()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .text_size(px(11.5))
+                        .text_color(p.text)
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = weak_restart.update(cx, |this, cx| {
+                                this.context_menu = None;
+                                this.batch_restart(cx);
+                            });
+                        })
+                        .child("Restart selected"),
+                )
+            })
+            .child(
+                div()
+                    .id("context-copy-names")
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(11.5))
+                    .text_color(p.text)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_copy.update(cx, |this, cx| this.copy_selection(false, cx));
+                    })
+                    .child("Copy names"),
+            )
+            .child(
+                div()
+                    .id("context-copy-uids")
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(11.5))
+                    .text_color(p.text)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_uids.update(cx, |this, cx| this.copy_selection(true, cx));
+                    })
+                    .child("Copy UIDs"),
+            )
+            .child(
+                div()
+                    .id("context-clear")
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_clear.update(cx, |this, cx| this.clear_selection(cx));
+                    })
+                    .child("Clear selection"),
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let _ = weak_close.update(cx, |this, _| this.context_menu = None);
+            });
+        Some(
+            gpui_kit::anchored()
+                .position(position)
+                .snap_to_window()
+                .child(menu)
+                .into_any_element(),
+        )
+    }
+}
+
+fn status_icon(text: &str, severity: u8, kind: &str) -> IconName {
+    if kind == "Pod" {
+        let lower = text.to_lowercase();
+        if lower.contains("running")
+            || lower.contains("ready")
+            || lower == "succeeded"
+            || lower == "completed"
+        {
+            return IconName::CirclePlay;
+        }
+        if lower.contains("pending")
+            || lower.contains("creating")
+            || lower.contains("initializing")
+            || lower.contains("terminating")
+        {
+            return IconName::TriangleAlert;
+        }
+        if lower.contains("fail")
+            || lower.contains("error")
+            || lower.contains("crash")
+            || lower.contains("backoff")
+            || lower.contains("unknown")
+            || lower.contains("notready")
+        {
+            return IconName::CircleStop;
+        }
+    }
+    match severity {
+        0 => IconName::CirclePlay,
+        1 => IconName::TriangleAlert,
+        _ => IconName::CircleStop,
+    }
 }
 
 /// The table's header, built from the visible subset of the kind's columns.
-fn table_columns(kind: &str, hidden: &BTreeSet<String>) -> Vec<TableColumn> {
-    columns_for(kind)
-        .iter()
-        .enumerate()
-        .filter(|(index, column)| *index == 0 || !hidden.contains(column.title))
-        .map(|(_index, column)| {
-            let mut tc = TableColumn::new(column.title, column.width);
-            if column.sort_key.is_some() {
-                tc = tc.numeric();
-            }
-            // `width` is the built-in proportion weight; the render path scales
-            // it to the space the table actually has.
-            tc
-        })
-        .collect()
-}
-
-/// The smallest readable width for a column before secondary columns are
-/// dropped on a narrow list or while the drawer is open. Name, Status, CPU,
-/// Memory and Age stay longest; network/ports/node go first.
-fn min_column_width(title: &str) -> f32 {
-    match title {
-        "Name" | "Release" => 100.0,
-        "Namespace" => 72.0,
-        "Status" => 68.0,
-        "Age" => 46.0,
-        "Ready" => 42.0,
-        "CPU" | "Memory" => 50.0,
-        "Restarts" | "Revision" | "Version" | "Keys" => 46.0,
-        "Net In" | "Net Out" | "Ports" | "Node" | "Class" => 52.0,
-        "Message" => 140.0,
-        "Image" | "Object" | "Schedule" | "Last schedule" => 92.0,
-        _ => 50.0,
-    }
-}
-
-/// The columns an operator reads first when the drawer takes half the list.
-/// Everything else is added back only when the remaining width can show it at
-/// close to its natural proportion.
-fn is_essential_column(title: &str) -> bool {
-    matches!(
-        title,
-        "Name"
-            | "Release"
-            | "Namespace"
-            | "Ready"
-            | "Status"
-            | "CPU"
-            | "Memory"
-            | "Age"
-            | "Type"
-            | "Object"
-            | "Message"
-    )
-}
-
-/// Pick the columns for the available width. Core columns are kept first;
-/// secondary columns return in their original order only while the space left
-/// can show them without squeezing Status or Name into a few letters.
-fn visible_column_indices(columns: &[TableColumn], available: f32) -> Vec<usize> {
-    let mut essential: Vec<usize> = (0..columns.len())
-        .filter(|&index| {
-            index == 0
-                || is_essential_column(columns[index].title.as_ref())
-                || columns[index].title.as_ref() == "Age"
-        })
-        .collect();
-    let total = |visible: &[usize]| -> f32 {
-        visible
+fn table_columns(
+    kind: &str,
+    hidden: &BTreeSet<String>,
+    widths: &BTreeMap<String, f32>,
+    show_net: bool,
+) -> Vec<TableColumn> {
+    let mut result = vec![TableColumn::new("", 30.0).fixed()];
+    result.extend(
+        columns_for(kind)
             .iter()
-            .map(|&index| min_column_width(&columns[index].title))
-            .sum()
-    };
-    while essential.len() > 1 && total(&essential) > available {
-        let drop = essential.iter().rposition(|&index| {
-            index != 0 && columns[index].title.as_ref() != "Age"
-        });
-        let Some(position) = drop else { break };
-        essential.remove(position);
-    }
-    let mut chosen = essential;
-    // Budget optional columns at their natural width, not at the bare minimum:
-    // an extra column is worth showing only if it does not squeeze Status or
-    // Name back into unreadable truncation.
-    let mut used: f32 = chosen.iter().map(|&index| columns[index].width).sum();
-    for index in 0..columns.len() {
-        if chosen.contains(&index) || index == 0 {
-            continue;
-        }
-        if used + columns[index].width <= available {
-            chosen.push(index);
-            used += columns[index].width;
-        }
-    }
-    chosen.sort_unstable();
-    chosen
-}
-
-/// Turn the selected columns into shares that add up to the available width.
-/// Default proportions always fill. Once the operator has custom shares those
-/// are respected, including a deliberate total other than one after a drag.
-fn resolved_shares(
-    columns: &[TableColumn],
-    visible: &[usize],
-    custom: &BTreeMap<String, f32>,
-) -> Vec<f32> {
-    let defaults: Vec<f32> = visible
-        .iter()
-        .map(|&index| columns[index].width.max(1.0))
-        .collect();
-    if custom.is_empty() {
-        let total: f32 = defaults.iter().sum();
-        return defaults.iter().map(|width| width / total).collect();
-    }
-    let known: Vec<Option<f32>> = visible
-        .iter()
-        .map(|&index| custom.get(columns[index].title.as_ref()).copied())
-        .collect();
-    if known.iter().all(Option::is_some) {
-        return known.into_iter().flatten().collect();
-    }
-    // A column without a stored share keeps its built-in share. It must not
-    // receive `1 - sum(others)`: that residual makes every untouched column
-    // move whenever one dragged column changes.
-    let default_total: f32 = defaults.iter().sum();
-    known
-        .into_iter()
-        .enumerate()
-        .map(|(position, share)| {
-            share.unwrap_or_else(|| {
-                if default_total > 0.0 {
-                    defaults[position] / default_total
-                } else {
-                    0.0
-                }
+            .enumerate()
+            .filter(|(index, column)| {
+                *index == 0
+                    || (!hidden.contains(column.title)
+                        && (show_net || !column.title.starts_with("Net ")))
             })
-        })
-        .collect()
-}
-
-fn macro_status_color(severity: u8, _kind: &str) -> gpui_kit::Rgba {
-    // Filled in by the view with the live palette; this keeps the cell builder
-    // free of a theme borrow.
-    match severity {
-        0 => gpui_kit::rgb(0x3fb950),
-        1 => gpui_kit::rgb(0xd6a329),
-        _ => gpui_kit::rgb(0xf85149),
-    }
+            .map(|(index, column)| {
+                let saved = widths.get(column.title).copied();
+                let width = saved.unwrap_or(column.width).clamp(48.0, 560.0);
+                let mut tc = TableColumn::new(column.title, width.max(56.0));
+                if column.sort_key.is_some() {
+                    tc = tc.numeric();
+                }
+                // Default columns size themselves from their content. A column the
+                // operator has explicitly resized keeps that width.
+                if saved.is_some() {
+                    tc = tc.fixed();
+                }
+                let _ = index;
+                tc
+            }),
+    );
+    result
 }
 
 impl Render for ResourceListView {
@@ -591,7 +1114,7 @@ impl Render for ResourceListView {
             || namespace != self.cache_namespace
             || query != self.cache_query
         {
-            self.rebuild(&store, namespace.clone(), query);
+            self.rebuild(&store, namespace.clone(), query, &p);
         }
 
         // Fit the columns to the space the window actually gives us: a narrow
@@ -600,63 +1123,53 @@ impl Render for ResourceListView {
         // second /scale_factor here — that used to drop columns on high-DPI
         // displays and to keep them dropped after the window was maximized.
         let viewport = window.viewport_size();
-        let viewport_width = f32::from(viewport.width);
-        let (drawer, ai) = self
+        let ai_open = self
             .workbench
             .upgrade()
-            .map(|workbench| {
-                let workbench = workbench.read(cx);
-                (
-                    if workbench.has_drawer() {
-                        workbench.drawer_width_for(viewport_width)
-                    } else {
-                        0.0
-                    },
-                    workbench.ai_width_for(viewport_width),
-                )
-            })
-            .unwrap_or((0.0, 0.0));
-        let available: f32 = (viewport_width
-            - (cairn_ui::theme::RAIL_WIDTH + cairn_ui::theme::SIDEBAR_WIDTH)
-            - drawer
-            - ai
-            - 8.0)
-            .max(280.0);
-        let visible = visible_column_indices(&self.columns, available);
-        let shares = resolved_shares(&self.columns, &visible, &self.fractions);
-        let mut rendered_columns = Vec::with_capacity(visible.len());
-        let mut last_rendered = Vec::with_capacity(visible.len());
-        for (position, &index) in visible.iter().enumerate() {
-            let mut column = self.columns[index].clone();
-            column.width = shares[position] * available;
-            last_rendered.push((column.title.to_string(), column.width));
-            rendered_columns.push(column);
+            .map(|wb| wb.read(cx).ai_dock_visible())
+            .unwrap_or(false);
+        let available: f32 = f32::from(viewport.width)
+            - (crate::app::rail_width() + cairn_ui::theme::SIDEBAR_WIDTH)
+            - if ai_open { 340.0 } else { 0.0 }
+            - 8.0;
+        let fitted_all = cairn_ui::widget::table::fitted_columns(&self.columns, &self.rows);
+        let mut used = 0.0;
+        let mut visible_columns = 0usize;
+        for (index, column) in fitted_all.iter().enumerate() {
+            let width = if column.flex { 150.0 } else { column.width };
+            if index > 0 && used + width > available {
+                break;
+            }
+            used += width;
+            visible_columns += 1;
         }
-        self.last_rendered = last_rendered;
-        let visible_columns = visible.len();
+        let visible_columns = visible_columns.max(2).min(self.columns.len());
 
-        let list_select = cx.entity().downgrade();
+        let list_toggle = cx.entity().downgrade();
+        let list_context = cx.entity().downgrade();
+        let list_open_cell = cx.entity().downgrade();
         let list_sort = cx.entity().downgrade();
         let list_refresh = cx.entity().downgrade();
         let list_columns = cx.entity().downgrade();
         let list_resize = cx.entity().downgrade();
-        let items = self.items.clone();
-        let workbench = self.workbench.clone();
         let kind = self.kind;
-        let columns = std::sync::Arc::new(rendered_columns);
+        let columns = std::sync::Arc::new(
+            fitted_all
+                .iter()
+                .take(visible_columns)
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
         let rows = std::sync::Arc::new(
             self.rows
                 .iter()
                 .map(|row| Row {
                     id: row.id.clone(),
-                    cells: visible
-                        .iter()
-                        .filter_map(|&index| row.cells.get(index).cloned())
-                        .collect(),
+                    cells: row.cells.iter().take(visible_columns).cloned().collect(),
+                    selected: row.selected,
                 })
                 .collect::<Vec<_>>(),
         );
-        let selected = self.selected.clone();
         let sort = self.sort.as_ref().and_then(|(title, ascending)| {
             columns
                 .iter()
@@ -668,6 +1181,9 @@ impl Render for ResourceListView {
             .map(|column| column.title.to_string())
             .collect();
         let count = self.items.len();
+        let selected_count = self.multi_selected.len();
+        let batch_bar = (selected_count > 0).then(|| self.batch_bar(cx));
+        let context_menu = self.context_menu(cx);
 
         div()
             .relative()
@@ -727,6 +1243,7 @@ impl Render for ResourceListView {
                         },
                     )),
             )
+            .when_some(batch_bar, |el, bar| el.child(bar))
             .when(count == 0, |el| {
                 el.child(empty(
                     IconName::Box,
@@ -740,20 +1257,17 @@ impl Render for ResourceListView {
                     "resource-table",
                     columns,
                     rows,
-                    selected.map(SharedString::from),
+                    None,
                     sort,
                     self.scroll.clone(),
-                    move |index: usize, window, cx| {
-                        let uid = items.get(index).map(|item| item.uid.clone());
-                        let uid_for_detail = uid.clone();
-                        let _ = list_select.update(cx, |this, cx| {
-                            this.selected = uid;
-                            cx.notify();
+                    move |index: usize, _button, _click_count, modifiers, _window, cx| {
+                        let _ = list_toggle.update(cx, |this, cx| {
+                            if modifiers.control || modifiers.platform || modifiers.shift {
+                                this.toggle_row(index, modifiers, cx);
+                            } else {
+                                this.open_row(index, cx);
+                            }
                         });
-                        if let Some(uid) = uid_for_detail {
-                            let _ = workbench
-                                .update(cx, |wb, cx| wb.select(Some(uid), cx));
-                        }
                     },
                     move |index: usize, _window, cx| {
                         let title = sort_titles
@@ -773,7 +1287,21 @@ impl Render for ResourceListView {
                     Some(std::sync::Arc::new(
                         move |index: usize, width: f32, commit: bool, _window, cx| {
                             let _ = list_resize.update(cx, |this, cx| {
-                                this.set_column_width(index, width, commit, available, cx);
+                                this.set_column_width(index, width, commit, cx);
+                            });
+                        },
+                    )),
+                    Some(std::sync::Arc::new(
+                        move |index: usize, modifiers, _window, cx| {
+                            let _ = list_open_cell.update(cx, |this, cx| {
+                                this.toggle_check(index, modifiers, cx);
+                            });
+                        },
+                    )),
+                    Some(std::sync::Arc::new(
+                        move |index: usize, position, _window, cx| {
+                            let _ = list_context.update(cx, |this, cx| {
+                                this.open_context_menu(index, position, cx);
                             });
                         },
                     )),
@@ -792,6 +1320,9 @@ impl Render for ResourceListView {
                     .text_color(p.text_faint)
                     .font_family(FONT_MONO)
                     .child(format!("{count} objects"))
+                    .when(selected_count > 0, |el| {
+                        el.child("·").child(format!("{selected_count} selected"))
+                    })
                     .child("·")
                     .child(format!("api {}", kind_api(kind)))
                     .child(div().flex_1())
@@ -811,91 +1342,11 @@ impl Render for ResourceListView {
                     }),
             )
             .when(self.columns_open, |el| el.child(self.columns_panel(cx)))
+            .when_some(context_menu, |el, menu| el.child(menu))
             .into_any_element()
     }
 }
 
 fn kind_api(kind: &str) -> &'static str {
     cairn_kube::kind_info(kind).map(|k| k.api).unwrap_or("v1")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        resolved_shares, table_columns, visible_column_indices,
-    };
-    use std::collections::{BTreeMap, BTreeSet};
-
-    fn pods() -> Vec<cairn_ui::widget::table::TableColumn> {
-        table_columns("Pod", &BTreeSet::new())
-    }
-
-    #[test]
-    fn default_columns_fill_the_available_width() {
-        let columns = pods();
-        assert_eq!(columns[0].title, "Name");
-        assert_eq!(columns[0].width, 150.0);
-        assert!(columns.iter().all(|column| !column.flex));
-
-        let visible = visible_column_indices(&columns, 1148.0);
-        assert_eq!(visible.len(), columns.len());
-        let shares = resolved_shares(&columns, &visible, &BTreeMap::new());
-        let total: f32 = shares.iter().map(|share| share * 1148.0).sum();
-        assert!((total - 1148.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn a_narrow_drawer_keeps_the_age_column_and_drops_secondary_ones() {
-        let columns = pods();
-        let visible = visible_column_indices(&columns, 578.0);
-        let titles: Vec<&str> = visible
-            .iter()
-            .map(|&index| columns[index].title.as_ref())
-            .collect();
-        assert!(titles.contains(&"Name"));
-        assert!(titles.contains(&"Status"));
-        assert!(titles.contains(&"CPU"));
-        assert!(titles.contains(&"Memory"));
-        assert!(titles.contains(&"Age"));
-        assert!(!titles.contains(&"Node"));
-        assert!(!titles.contains(&"Ports"));
-
-        let shares = resolved_shares(&columns, &visible, &BTreeMap::new());
-        let total: f32 = shares.iter().map(|share| share * 578.0).sum();
-        assert!((total - 578.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn custom_shares_are_not_renormalised_by_another_columns_drag() {
-        let columns = pods();
-        let visible: Vec<usize> = (0..columns.len()).collect();
-        let mut custom = BTreeMap::new();
-        for &index in &visible {
-            custom.insert(columns[index].title.to_string(), 0.05);
-        }
-        custom.insert("Name".into(), 0.30);
-        let before = resolved_shares(&columns, &visible, &custom);
-        custom.insert("CPU".into(), 0.20);
-        let after = resolved_shares(&columns, &visible, &custom);
-        let name = columns.iter().position(|column| column.title == "Name").unwrap();
-        let cpu = columns.iter().position(|column| column.title == "CPU").unwrap();
-        assert_eq!(before[name], after[name]);
-        assert_eq!(after[cpu], 0.20);
-    }
-
-    #[test]
-    fn a_partial_custom_map_does_not_recompute_untouched_columns() {
-        let columns = pods();
-        let visible: Vec<usize> = (0..columns.len()).collect();
-        let mut custom = BTreeMap::new();
-        custom.insert("Name".into(), 0.35);
-        let before = resolved_shares(&columns, &visible, &custom);
-        custom.insert("Name".into(), 0.50);
-        let after = resolved_shares(&columns, &visible, &custom);
-        for (index, column) in columns.iter().enumerate() {
-            if column.title != "Name" {
-                assert_eq!(before[index], after[index], "{} moved", column.title);
-            }
-        }
-    }
 }

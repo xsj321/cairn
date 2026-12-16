@@ -1,7 +1,8 @@
 //! Tab strips: the document model of the workbench.
+use crate::theme::px;
 
 use gpui_kit::{
-    App, MouseButton, Rgba, SharedString, Window, div, prelude::*, px,
+    App, MouseButton, Point, Rgba, SharedString, Window, div, prelude::*,
 };
 use gpui_kit::assets::IconName;
 
@@ -49,89 +50,106 @@ impl TabItem {
 }
 
 /// The workbench tab strip.
-pub fn tab_strip<OnSelect, OnClose>(
+pub fn tab_strip<OnSelect, OnClose, OnContext>(
     cx: &App,
     tabs: &[TabItem],
     active: Option<&str>,
     on_select: OnSelect,
     on_close: OnClose,
+    on_context: OnContext,
 ) -> impl IntoElement
 where
     OnSelect: Fn(SharedString, &mut Window, &mut App) + Clone + 'static,
     OnClose: Fn(SharedString, &mut Window, &mut App) + Clone + 'static,
+    OnContext: Fn(SharedString, Point<gpui_kit::Pixels>, &mut Window, &mut App) + Clone + 'static,
 {
     let p = palette(cx);
     div()
         .flex()
         .flex_row()
         .items_end()
+        .gap(px(1.0))
         .h(px(TABBAR_HEIGHT))
         .flex_shrink_0()
+        .px(px(4.0))
         .bg(p.bg)
         .border_b_1()
-        .border_color(p.border)
+        .border_color(p.border_soft)
         .overflow_hidden()
         .children(tabs.iter().map(|tab| {
             let is_active = active.map(|a| a == tab.id.as_ref()).unwrap_or(false);
             let on_select = on_select.clone();
-            let on_close = on_close.clone();
+            let on_close_mid = on_close.clone();
+            let on_close_btn = on_close.clone();
+            let on_context = on_context.clone();
             let id = tab.id.clone();
-            let close_id = tab.id.clone();
+            let close_mid = tab.id.clone();
+            let close_btn = tab.id.clone();
+            let context_id = tab.id.clone();
+            let closable = tab.closable && !tab.pinned;
+            let group = SharedString::from(format!("tab-group-{}", tab.id));
             div()
                 .id(SharedString::from(format!("tab-{}", tab.id)))
+                .group(group.clone())
+                .relative()
                 .flex()
                 .items_center()
-                .gap(px(7.0))
-                .h(px(TABBAR_HEIGHT - 1.0))
-                .max_w(px(230.0))
-                .px(px(10.0))
+                .gap(px(6.0))
+                .h(px(TABBAR_HEIGHT - 2.0))
+                .max_w(px(220.0))
+                .px(px(9.0))
                 .flex_shrink_0()
                 .cursor_pointer()
-                .border_t_2()
-                .border_color(if is_active { tab.color } else { gpui_kit::rgba(0x00000000) })
-                .when(is_active, |el| el.bg(p.panel))
-                .when(!is_active, |el| el.hover(|s| s.bg(p.panel)))
+                .rounded_t(px(6.0))
+                .border_1()
+                .border_b_0()
+                .border_color(if is_active { p.border } else { gpui_kit::rgba(0x00000000) })
+                .when(is_active, |el| el.bg(p.elevated).text_color(p.text))
+                .when(!is_active, |el| {
+                    el.bg(gpui_kit::rgba(0x00000000))
+                        .text_color(p.text_muted)
+                        .hover(|s| s.bg(p.panel))
+                })
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     on_select(id.clone(), window, cx);
                 })
-                .child(icon(tab.icon, 13.0, if is_active { tab.color } else { p.text_faint }))
+                .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                    if closable {
+                        cx.stop_propagation();
+                        on_close_mid(close_mid.clone(), window, cx);
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    on_context(context_id.clone(), event.position, window, cx);
+                })
+                .child(icon(tab.icon, 12.0, if is_active { tab.color } else { p.text_faint }))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
                         .min_w_0()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_family(FONT_UI)
-                                .text_color(if is_active { p.text } else { p.text_muted })
-                                .child(tab.title.clone()),
-                        )
-                        .when_some(tab.detail.clone(), |el, detail| {
-                            el.child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(p.text_faint)
-                                    .child(detail),
-                            )
-                        }),
+                        .truncate()
+                        .text_size(px(11.5))
+                        .font_family(FONT_UI)
+                        .child(tab.title.clone()),
                 )
-                .when(tab.closable && !tab.pinned, |el| {
+                .when(closable, |el| {
                     el.child(
                         div()
-                            .id(SharedString::from(format!("close-{}", close_id)))
+                            .id(SharedString::from(format!("close-{}", close_btn)))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .w(px(18.0))
-                            .h(px(18.0))
+                            .w(px(16.0))
+                            .h(px(16.0))
                             .rounded(px(4.0))
+                            .opacity(if is_active { 0.65 } else { 0.0 })
+                            .group_hover(group, |s| s.opacity(1.0))
                             .hover(|s| s.bg(p.active))
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 cx.stop_propagation();
-                                on_close(close_id.clone(), window, cx);
+                                on_close_btn(close_btn.clone(), window, cx);
                             })
-                            .child(icon(IconName::X, 11.0, p.text_faint)),
+                            .child(icon(IconName::X, 10.0, p.text_muted)),
                     )
                 })
         }))

@@ -1,4 +1,5 @@
 //! The detail drawer: everything about one object, without leaving the list.
+use cairn_ui::theme::px;
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -22,7 +23,7 @@ use gpui_kit::component::chart::LineChart;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Entity, MouseButton, Render, ScrollHandle, SharedString,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, relative,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, relative,
 };
 use gpui_kit::assets::IconName;
 
@@ -254,11 +255,6 @@ pub struct DetailView {
     /// Shared by every selectable text run in the drawer, so a drag can span
     /// labels and values and Ctrl+C copies the selected slice.
     text_selection: TextSelectionHandle,
-    /// `target:port` keys whose `kubectl port-forward` child is starting.
-    forward_pending: HashSet<String>,
-    /// Last failure per `target:port`, shown inline under the port row so a
-    /// failed forward never looks like a dead button.
-    forward_errors: HashMap<String, String>,
     scroll: ScrollHandle,
     events_scroll: ScrollHandle,
     yaml_scroll: UniformListScrollHandle,
@@ -326,8 +322,6 @@ impl DetailView {
             applying: false,
             secret_revealed: false,
             text_selection: TextSelectionHandle::new("", _cx),
-            forward_pending: HashSet::new(),
-            forward_errors: HashMap::new(),
             scroll: ScrollHandle::new(),
             events_scroll: ScrollHandle::new(),
             yaml_scroll: UniformListScrollHandle::new(),
@@ -1148,6 +1142,7 @@ impl DetailView {
         let pod_namespace = resource.namespace.clone().unwrap_or_default();
         let pod_name = resource.name.clone();
         let is_pod = resource.kind == "Pod";
+        let is_service = resource.kind == "Service";
 
         div()
             .flex()
@@ -1590,6 +1585,26 @@ impl DetailView {
                     },
                 ))
             })
+            .when(is_pod || is_service, |el| {
+                let target = if is_pod {
+                    format!("pod/{}", pod_name)
+                } else {
+                    format!("service/{}", pod_name)
+                };
+                let weak = self.workbench.clone();
+                el.child(action_button(
+                    "open-forward",
+                    IconName::Plug,
+                    "Forward",
+                    p.accent,
+                    move |_, window, cx| {
+                        let target = target.clone();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_port_forward(target, window, cx);
+                        });
+                    },
+                ))
+            })
             .child(div().flex_1())
             .child(
                 div()
@@ -1686,6 +1701,7 @@ impl DetailView {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .occlude()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .px(px(12.0))
@@ -1695,7 +1711,10 @@ impl DetailView {
     }
 
     /// Listening ports plus local port-forward controls for Pods, Services and
-    /// EndpointSlices (through the Pod each endpoint points at).
+    /// EndpointSlices (through the Pod each endpoint points at). Forwarding
+    /// opens the fiber-managed port-forward pane with target and ports filled
+    /// and starts it immediately, so the process lifetime stays owned by that
+    /// pane's component fiber.
     fn ports_section(
         &mut self,
         resource: &Resource,
@@ -1706,273 +1725,86 @@ impl DetailView {
             return None;
         }
         let p = palette(cx);
-        let active = self
-            .workbench
-            .upgrade()
-            .map(|workbench| workbench.read(cx).port_forwards.views_for(&resource.uid))
-            .unwrap_or_default();
         let mut rows: Vec<AnyElement> = Vec::new();
         for (index, option) in options.into_iter().enumerate() {
-            let key = format!("{}:{}", option.target, option.port);
-            let existing = active
-                .iter()
-                .find(|view| view.target == option.target && view.remote_port == option.port)
-                .cloned();
-            let pending = self.forward_pending.contains(&key);
             let can_forward = option.protocol == "TCP";
             let title = format!("{}/{}", option.port, option.protocol);
-            let subtitle = if option.protocol == "TCP" {
+            let subtitle = if can_forward {
                 option.label.clone()
             } else {
                 format!("{} · TCP only", option.label)
             };
             let row_id = format!("forward-{}-{}-{}", resource.uid, option.port, index);
-            let mut control: AnyElement = if let Some(view) = existing {
-                let url = format!("http://127.0.0.1:{}", view.local_port);
-                let stop_workbench = self.workbench.clone();
-                let stop_detail = cx.entity().downgrade();
-                let stop_id = view.id;
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(selectable_text(
-                        "forward-url",
-                        url.clone(),
-                        9.5,
-                        p.success,
-                        true,
-                        gpui_kit::FontWeight::NORMAL,
-                    ))
-                    .child(copy_button(
-                        format!("{row_id}-copy"),
-                        url,
-                        p.text_faint,
-                    ))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{row_id}-stop")))
-                            .occlude()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(4.0))
-                            .h(px(22.0))
-                            .px(px(7.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(p.hover))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                let _ = stop_workbench.update(cx, |workbench, cx| {
-                                    workbench.port_forwards.stop(stop_id);
-                                    workbench.toast("port-forward stopped", 1, cx);
-                                });
-                                let _ = stop_detail.update(cx, |_, cx| cx.notify());
-                            })
-                            .child(icon(IconName::CircleStop, 11.0, p.danger))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(p.text_muted)
-                                    .child("Stop"),
-                            ),
-                    )
-                    .into_any_element()
-            } else if pending {
-                div()
-                    .text_size(px(9.5))
-                    .text_color(p.text_faint)
-                    .child("Starting…")
-                    .into_any_element()
-            } else if can_forward {
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .py(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(selectable_text(
+                            "port-list",
+                            title,
+                            10.5,
+                            p.text,
+                            true,
+                            gpui_kit::FontWeight::NORMAL,
+                        ))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(9.0))
+                                .text_color(p.text_faint)
+                                .child(selectable_text(
+                                    "port-target",
+                                    subtitle,
+                                    9.0,
+                                    p.text_faint,
+                                    false,
+                                    gpui_kit::FontWeight::NORMAL,
+                                )),
+                        ),
+                );
+            if can_forward {
                 let workbench = self.workbench.clone();
-                let detail = cx.entity().downgrade();
-                let scope = self
-                    .workbench
-                    .upgrade()
-                    .and_then(|workbench| workbench.read(cx).port_forward_scope().ok());
                 let target = option.target.clone();
-                let label = option.label.clone();
-                let protocol = option.protocol.clone();
                 let port = option.port;
-                let uid = resource.uid.clone();
-                let namespace = resource
-                    .namespace
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string());
-                let pending_key = key.clone();
-                div()
-                    .id(SharedString::from(format!("{row_id}-start")))
-                    .occlude()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(4.0))
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(p.border)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(p.hover))
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let Some((kubeconfig, context)) = scope.clone() else {
-                            let message = workbench
-                                .upgrade()
-                                .and_then(|workbench| {
-                                    workbench
-                                        .read(cx)
-                                        .port_forward_scope()
-                                        .err()
-                                })
-                                .unwrap_or_else(|| "No cluster connected".into());
-                            let _ = detail.update(cx, |this, cx| {
-                                this.forward_errors
-                                    .insert(pending_key.clone(), message.clone());
-                                cx.notify();
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("{row_id}-start")))
+                        .occlude()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(4.0))
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(p.border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            let target = target.clone();
+                            let _ = workbench.update(cx, |this, cx| {
+                                this.open_port_forward_with_port(target, port, window, cx);
                             });
-                            let _ = workbench.update(cx, |workbench, cx| {
-                                workbench.toast(message, 2, cx);
-                            });
-                            return;
-                        };
-                        let Some(id) = workbench.upgrade().map(|workbench| {
-                            workbench.update(cx, |workbench, _| {
-                                workbench.port_forwards.reserve_id()
-                            })
-                        }) else {
-                            return;
-                        };
-                        let _ = detail.update(cx, |this, cx| {
-                            this.forward_pending.insert(pending_key.clone());
-                            this.forward_errors.remove(&pending_key);
-                            cx.notify();
-                        });
-                        let weak = workbench.clone();
-                        let notify = detail.clone();
-                        let target = target.clone();
-                        let label = label.clone();
-                        let protocol = protocol.clone();
-                        let uid = uid.clone();
-                        let namespace = namespace.clone();
-                        let pending_key = pending_key.clone();
-                        let spawn_target = target.clone();
-                        let error_key = pending_key.clone();
-                        cx.spawn(async move |cx| {
-                            let result = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    crate::port_forward::spawn_forward(
-                                        id,
-                                        kubeconfig.as_deref(),
-                                        context.as_deref(),
-                                        &namespace,
-                                        &spawn_target,
-                                        port,
-                                        &protocol,
-                                        label,
-                                        uid,
-                                    )
-                                })
-                                .await;
-                            let failure = result.as_ref().err().cloned();
-                            let _ = notify.update(cx, |this, cx| {
-                                this.forward_pending.remove(&pending_key);
-                                match &failure {
-                                    Some(error) => {
-                                        this.forward_errors
-                                            .insert(error_key.clone(), error.clone());
-                                    }
-                                    None => {
-                                        this.forward_errors.remove(&error_key);
-                                    }
-                                }
-                                cx.notify();
-                            });
-                            let _ = weak.update(cx, |workbench, cx| match result {
-                                Ok(forward) => {
-                                    let local = forward.local_port;
-                                    workbench.port_forwards.insert(forward);
-                                    workbench.toast(
-                                        format!("forwarding 127.0.0.1:{local} → {target}:{port}"),
-                                        1,
-                                        cx,
-                                    );
-                                }
-                                Err(error) => {
-                                    workbench.toast(format!("port-forward failed: {error}"), 2, cx);
-                                }
-                            });
-                            let _ = notify.update(cx, |_, cx| cx.notify());
                         })
-                        .detach();
-                    })
-                    .child(icon(IconName::PlugZap, 11.0, p.accent))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(p.text_muted)
-                            .child("Forward"),
-                    )
-                    .into_any_element()
-            } else {
-                div().into_any_element()
-            };
-
-            rows.push(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .py(px(4.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .flex_1()
-                            .min_w_0()
-                            .child(selectable_text(
-                                "port-list",
-                                title,
-                                10.5,
-                                p.text,
-                                true,
-                                gpui_kit::FontWeight::NORMAL,
-                            ))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(9.0))
-                                    .text_color(p.text_faint)
-                                    .child(selectable_text(
-                                        "port-target",
-                                        subtitle,
-                                        9.0,
-                                        p.text_faint,
-                                        false,
-                                        gpui_kit::FontWeight::NORMAL,
-                                    )),
-                            )
-                            .when_some(self.forward_errors.get(&key).cloned(), |el, error| {
-                                el.child(
-                                    div()
-                                        .text_size(px(9.0))
-                                        .text_color(p.danger)
-                                        .child(selectable_text(
-                                            "forward-error",
-                                            error,
-                                            9.0,
-                                            p.danger,
-                                            false,
-                                            gpui_kit::FontWeight::NORMAL,
-                                        )),
-                                )
-                            }),
-                    )
-                    .child(control)
-                    .into_any_element(),
-            );
+                        .child(icon(IconName::PlugZap, 11.0, p.accent))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.text_muted)
+                                .child("Forward"),
+                        ),
+                );
+            }
+            rows.push(row.into_any_element());
         }
         Some(
             div()
@@ -3558,6 +3390,7 @@ impl DetailView {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .occlude()
             .overflow_y_scroll()
             .track_scroll(&self.events_scroll)
             .child(
@@ -3593,6 +3426,7 @@ impl DetailView {
             .flex_col()
             .max_h(px(180.0))
             .min_h_0()
+            .occlude()
             .overflow_y_scroll()
             .track_scroll(&self.events_scroll)
             .child(

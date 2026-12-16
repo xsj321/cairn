@@ -5,6 +5,7 @@
 //! that matters for an operator transcript, with GPUI's `StyledText` so inline
 //! spans still wrap naturally: headings, paragraphs, bullet/numbered lists,
 //! blockquotes, fenced code, tables, bold/italic, inline code and links.
+use cairn_ui::theme::px;
 
 use std::ops::Range;
 
@@ -14,8 +15,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{SelectableText, TextSelectionHandle};
 use gpui_kit::{
     AnyElement, ClipboardItem, FontStyle, FontWeight, HighlightStyle, SharedString,
-    TextStyleRefinement, Window, div, prelude::*, px,
-};
+    TextStyleRefinement, Window, div, prelude::*, };
 
 pub fn render(
     text: &str,

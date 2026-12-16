@@ -38,6 +38,13 @@ pub struct PaneSeed {
     pub cluster: Option<ClusterHandle>,
     /// The active namespace filter, if one is set.
     pub namespace: Option<String>,
+    /// A resource target (for example `pod/api`) a pane was opened with.
+    pub target: Option<String>,
+    /// Port-forward pane seeding: local and remote port, and whether to start
+    /// immediately when opened from a listening-port row.
+    pub forward_local: Option<u16>,
+    pub forward_remote: Option<u16>,
+    pub forward_auto_start: bool,
 }
 
 impl PaneSeed {

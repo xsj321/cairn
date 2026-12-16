@@ -159,17 +159,18 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   line left readable. The tab strip has left/right arrows that light up only when the open tabs
   overflow; they scroll the strip a page at a time.
 - Pods, Services and EndpointSlices show their listening ports in both the table and the drawer.
-  Pod and Service ports (and EndpointSlice endpoints resolved to their target Pod) offer a local
-  `kubectl port-forward` on 127.0.0.1 with a copyable address and Stop control; simulated clusters
-  report that forwarding is unavailable.
-- Resource tables with columns, sorting, filtering, namespace scoping and per-kind column
-  preferences that survive restarts. Columns fill the table width by default and scale
-  proportionally with the window and open drawer; the drawer compresses columns and drops
-  secondary ones while keeping Name, Status, CPU, Memory and Age visible. Dragging a column
-  divider changes only that column's share, and the hit strip is a quarter of its old width. The
-  detail drawer starts at half the content area; dragging its splitter replaces that default
-  with the operator's own width. The namespace filter is searchable and multi-select, and both topbar
-  menus scroll instead of clipping a long kubeconfig or namespace list.
+  A port row's Forward opens the port-forward pane with target, local and remote port prefilled
+  and starts it immediately; the pane owns one component fiber per tunnel, reports ready/retrying
+  state, reconnects with bounded backoff and stops the child from the fiber's inverse. Simulated
+  clusters refuse to start one, and a missing `kubectl` is shown instead of looking like a dead
+  button.
+- Resource tables have meaningful per-kind columns, sorting, filtering, namespace scoping and
+  per-kind preferences that survive restarts. Default columns size to their content while manual
+  widths stay pinned; dragging one divider changes only that column, and overflowing columns are
+  dropped from the right. Rows support checkbox/Ctrl/Shift multi-select, copy, batch delete and
+  restart, plus a hover `…`/right-click context menu. Opening a row shows the detail drawer as an
+  overlay starting at half the content area and drag-resizable from 50% to 100%, so the table
+  behind it never gets squeezed. The namespace filter is searchable and multi-select.
 - Expanded metric charts keep an independent time range per metric (30m/1h/3h/8h/12h), query
   Prometheus history for that interval when a Prometheus provider is active, and fall back to
   live in-memory samples without one. Container CPU/memory cards expand with the same chart and
@@ -177,6 +178,10 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   same colour as their legend entries.
   Drawer text joins one selection document so it can be selected and copied with Ctrl/Cmd+C,
   and Pod CPU/memory sparkline controls sit at the right edge of their rows.
+- Background cluster setup fans discovery and the first sync across workers, retries a failed
+  initial connection five times with backoff, and keeps other kubeconfig contexts warm as
+  background sessions. Context aliases, collapsible left rail, a themed custom title bar and
+  automatic or manual UI scale (75%–200%) are stored in the window preferences.
 - Pod and Node tables and drawers show CPU in millicores (always suffixed `m`, never an unlabelled
   core fraction), memory in MiB/GiB, and network receive/transmit rates from Prometheus. Drawer
   charts mark requests and limits for pods, and capacity, total requests and total limits for

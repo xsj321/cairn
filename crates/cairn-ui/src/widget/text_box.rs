@@ -3,13 +3,14 @@
 //! Written rather than reused so that the filter boxes, the palette and the
 //! YAML finder all share one behaviour: byte-safe editing, select-all, copy and
 //! paste, submit and cancel callbacks.
+use crate::theme::px;
 
 use std::ops::Range;
 
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    KeyDownEvent, MouseButton, Render, SharedString, UTF16Selection, Window, div, prelude::*, px,
-    size,
+    KeyDownEvent, MouseButton, Render, SharedString, UTF16Selection, Window, canvas, div,
+    prelude::*, size,
 };
 
 use crate::theme::{FONT_UI, palette};
@@ -358,16 +359,6 @@ impl Render for TextBox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let focused = self.focus.is_focused(window);
-        if focused {
-            // Registering on click alone missed keyboard focus (Tab) and left
-            // the platform without a handler for WM_CHAR / IME composition.
-            let bounds = self.last_bounds.unwrap_or_else(|| window.bounds());
-            window.handle_input(
-                &self.focus,
-                ElementInputHandler::new(bounds, cx.entity()),
-                cx,
-            );
-        }
         let chars: Vec<char> = self.text.chars().collect();
         let before: String = chars[..self.cursor.min(chars.len())].iter().collect();
         let after: String = chars[self.cursor.min(chars.len())..].iter().collect();
@@ -415,6 +406,26 @@ impl Render for TextBox {
                     cx.notify();
                 }),
             )
+            .child({
+                // GPUI registers platform text input during the paint phase.
+                // Binding it here (not in `render`) lets Tab focus, clicks and
+                // re-renders keep WM_CHAR and IME composition working.
+                let focus = self.focus.clone();
+                let view = cx.entity();
+                canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+                    if focus.is_focused(window) {
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, view),
+                            cx,
+                        );
+                    }
+                })
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+            })
             // The hint is for an empty field that is not being edited. Once
             // the field has focus it is just text in the way of the caret.
             .when(self.text.is_empty() && !focused, |el| {

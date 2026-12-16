@@ -4,13 +4,13 @@
 //! pane — with its declared coeffects, the providers it resolved them to, its
 //! lifecycle state and the bindings it installed. Turning the cluster component
 //! off here deactivates every pane at once, without a restart.
+use cairn_ui::theme::px;
 
 use cairn_core::{Context as CoreContext, Event, State};
-use cairn_ui::theme::{FONT_MONO, RADIUS, palette};
-use cairn_ui::widget::{badge, dot, icon, icon_button, section_title};
+use cairn_ui::theme::{FONT_MONO, palette};
+use cairn_ui::widget::{badge, dot, icon, section_title};
 use gpui_kit::{
-    AnyElement, App, MouseButton, Render, SharedString, WeakEntity, Window, div, prelude::*, px,
-};
+    AnyElement, App, MouseButton, Render, WeakEntity, Window, div, prelude::*, };
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
@@ -257,6 +257,7 @@ impl Render for CompositionView {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
+                    .occlude()
                     .overflow_y_scroll()
                     .child(
                         div()

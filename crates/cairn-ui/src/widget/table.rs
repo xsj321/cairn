@@ -2,16 +2,19 @@
 //!
 //! Rows are uniform height and drawn through `uniform_list`, so a namespace with
 //! five thousand pods scrolls at the same cost as one with five.
+use crate::theme::px;
 
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
-    App, CursorStyle, MouseButton, Rgba, SharedString, UniformListScrollHandle, Window, div,
-    prelude::*, px, uniform_list,
+    App, CursorStyle, Modifiers, MouseButton, Point, Rgba, SharedString,
+    UniformListScrollHandle, Window, div, prelude::*, uniform_list,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
 
 use crate::theme::{FONT_MONO, FONT_UI, HEADER_HEIGHT, ROW_HEIGHT, palette};
+use crate::widget::controls::icon;
 
 #[derive(Clone)]
 pub struct TableColumn {
@@ -21,6 +24,9 @@ pub struct TableColumn {
     /// The flexible column absorbs the space the fixed ones leave, so a narrow
     /// window truncates names instead of pushing columns off the edge.
     pub flex: bool,
+    /// When set, the column width is derived from its header and cell text
+    /// instead of the declared default. A user-resized column clears this.
+    pub auto_width: bool,
 }
 
 impl TableColumn {
@@ -30,11 +36,19 @@ impl TableColumn {
             width,
             numeric: false,
             flex: false,
+            auto_width: true,
         }
+    }
+
+    /// Pin this column to its declared width (used once the user has resized it).
+    pub fn fixed(mut self) -> TableColumn {
+        self.auto_width = false;
+        self
     }
 
     pub fn flexible(mut self) -> TableColumn {
         self.flex = true;
+        self.auto_width = false;
         self
     }
 
@@ -49,6 +63,10 @@ pub struct Cell {
     pub text: SharedString,
     pub color: Option<Rgba>,
     pub mono: bool,
+    /// A semantic icon drawn before the text (used by status cells).
+    pub icon: Option<IconName>,
+    /// Render the value as a compact semantic badge instead of plain text.
+    pub badge: bool,
 }
 
 impl Cell {
@@ -57,6 +75,8 @@ impl Cell {
             text: text.into(),
             color: None,
             mono: false,
+            icon: None,
+            badge: false,
         }
     }
 
@@ -65,11 +85,24 @@ impl Cell {
             text: text.into(),
             color: Some(color),
             mono: false,
+            icon: None,
+            badge: false,
         }
     }
 
     pub fn mono(mut self) -> Cell {
         self.mono = true;
+        self
+    }
+
+    pub fn with_icon(mut self, icon: IconName) -> Cell {
+        self.icon = Some(icon);
+        self.badge = true;
+        self
+    }
+
+    pub fn badge(mut self) -> Cell {
+        self.badge = true;
         self
     }
 }
@@ -78,6 +111,7 @@ impl Cell {
 pub struct Row {
     pub id: SharedString,
     pub cells: Vec<Cell>,
+    pub selected: bool,
 }
 
 impl Row {
@@ -85,9 +119,18 @@ impl Row {
         Row {
             id: id.into(),
             cells,
+            selected: false,
         }
     }
+
+    pub fn selected(mut self, selected: bool) -> Row {
+        self.selected = selected;
+        self
+    }
 }
+
+pub type RowOpen = Arc<dyn Fn(usize, Modifiers, &mut Window, &mut App) + 'static>;
+pub type RowContext = Arc<dyn Fn(usize, Point<gpui_kit::Pixels>, &mut Window, &mut App) + 'static>;
 
 #[allow(clippy::too_many_arguments)]
 pub fn data_table<OnRow, OnSort>(
@@ -101,23 +144,75 @@ pub fn data_table<OnRow, OnSort>(
     on_row: OnRow,
     on_sort: OnSort,
     on_resize: Option<Arc<dyn Fn(usize, f32, bool, &mut Window, &mut App) + 'static>>,
+    on_open: Option<RowOpen>,
+    on_context: Option<RowContext>,
 ) -> impl IntoElement
 where
-    OnRow: Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    OnRow: Fn(usize, MouseButton, usize, Modifiers, &mut Window, &mut App) + Clone + 'static,
     OnSort: Fn(usize, &mut Window, &mut App) + Clone + 'static,
 {
+    let fitted = fitted_columns(columns.as_ref(), rows.as_ref());
+    let columns = Arc::new(fitted);
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .w_full()
-        .child(header(cx, columns.clone(), sort, on_sort, on_resize))
-        .child(body(cx, id, columns, rows, selected, scroll, on_row))
+        .child(header(cx, id, columns.clone(), sort, on_sort, on_resize))
+        .child(body(
+            cx, id, columns, rows, selected, scroll, on_row, on_open, on_context,
+        ))
+}
+
+/// Fit every auto-width column to its header and widest cell. Kept public so a
+/// view can plan how many columns fit in the available width before rendering.
+pub fn fitted_columns(columns: &[TableColumn], rows: &[Row]) -> Vec<TableColumn> {
+    let mut fitted = columns.to_vec();
+    for (index, column) in fitted.iter_mut().enumerate() {
+        if !column.auto_width || column.flex {
+            continue;
+        }
+        let mut width = text_width(column.title.as_ref(), 11.0);
+        for row in rows.iter() {
+            if let Some(cell) = row.cells.get(index) {
+                let glyph = if cell.mono { 0.64 } else { 0.6 };
+                let mut cell_width = text_width_with(cell.text.as_ref(), 12.0, glyph);
+                if cell.icon.is_some() {
+                    cell_width += 15.0;
+                }
+                if cell.badge {
+                    cell_width += 10.0;
+                }
+                width = width.max(cell_width);
+            }
+        }
+        // Cell padding plus the sort indicator's footprint.
+        column.width = (width + 40.0).clamp(56.0, 420.0);
+    }
+    fitted
+}
+
+/// Approximate rendered text width without a text system pass. Latin glyphs are
+/// near half an em; CJK and other wide glyphs are near a full em.
+fn text_width(text: &str, size: f32) -> f32 {
+    text_width_with(text, size, 0.6)
+}
+
+fn text_width_with(text: &str, size: f32, narrow: f32) -> f32 {
+    let mut width = 0.0;
+    for ch in text.chars() {
+        let em = ch as u32;
+        let wide = matches!(em, 0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6);
+        width += if wide { size } else { size * narrow };
+    }
+    width
 }
 
 #[derive(Clone)]
 struct HeaderResize {
+    table: &'static str,
     index: usize,
     start_width: f32,
     /// Pointer x at the first drag-move. Column widths are recomputed from
@@ -158,6 +253,7 @@ fn finish_resize(
 
 fn header<OnSort>(
     cx: &App,
+    table: &'static str,
     columns: Arc<Vec<TableColumn>>,
     sort: Option<(usize, bool)>,
     on_sort: OnSort,
@@ -190,6 +286,11 @@ where
             // Do not read a closure captured by every handle: that was the
             // path by which one drag resized several columns at once.
             let state = event.drag(cx);
+            // Drag moves are broadcast to every registered header listener;
+            // ignore a drag that belongs to another table.
+            if state.table != table {
+                return;
+            }
             let pointer = f32::from(event.event.position.x);
             let start = *state.origin.lock().unwrap().get_or_insert(pointer);
             let width = (state.start_width + pointer - start).clamp(48.0, 560.0);
@@ -218,7 +319,14 @@ where
             let active_sort = sort.map(|(i, _)| i == index).unwrap_or(false);
             let ascending = sort.map(|(_, a)| a).unwrap_or(true);
             let resize = on_resize.clone().map(|on_resize| {
+                // This state object is a fresh, per-render handle; the drag
+                // itself carries the persistent `HeaderResize` created when
+                // the pointer was pressed. `on_drag_move` therefore reads
+                // `event.drag(cx)` for origin/last/moved rather than these
+                // render-scoped cells, which is what made the old resize
+                // accumulate deltas and lag behind the pointer.
                 let state = HeaderResize {
+                    table,
                     index,
                     start_width: column.width,
                     origin: Arc::new(Mutex::new(None)),
@@ -265,16 +373,15 @@ where
                         div()
                             .id(SharedString::from(format!("th-resize-{index}")))
                             .absolute()
-                            // One quarter of the old 10 px hit strip, so a
-                            // narrow divider does not swallow the header text
-                            // or the neighbouring sort target.
-                            .right(px(-1.25))
+                            // An 8px grab target near the edge, drawn as a 1px
+                            // line so resting separators do not read as bars.
+                            .right(px(-4.0))
                             .top(px(0.0))
-                            .w(px(2.5))
+                            .w(px(8.0))
                             .h(px(HEADER_HEIGHT))
-                            .bg(p.border)
+                            .bg(gpui_kit::rgba(0x00000000))
+                            .hover(|style| style.bg(p.hover))
                             .cursor(CursorStyle::ResizeLeftRight)
-                            .hover(|style| style.bg(p.accent))
                             .occlude()
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 // Pressing the divider must not sort the header
@@ -291,7 +398,16 @@ where
                             })
                             .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
                                 finish_resize(&out_active, &out_resize, window, cx);
-                            }),
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(3.5))
+                                    .top(px(0.0))
+                                    .w(px(1.0))
+                                    .h(px(HEADER_HEIGHT))
+                                    .bg(p.border),
+                            ),
                     )
                 })
         }))
@@ -306,9 +422,11 @@ fn body<OnRow>(
     selected: Option<SharedString>,
     scroll: UniformListScrollHandle,
     on_row: OnRow,
+    on_open: Option<RowOpen>,
+    on_context: Option<RowContext>,
 ) -> impl IntoElement
 where
-    OnRow: Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    OnRow: Fn(usize, MouseButton, usize, Modifiers, &mut Window, &mut App) + Clone + 'static,
 {
     let count = rows.len();
     let palette_now = palette(cx);
@@ -316,6 +434,7 @@ where
     // sizes to its content and pushes the status bar out of the window.
     div()
         .relative()
+        .occlude()
         .flex()
         .flex_grow(1.0)
         .min_h_0()
@@ -328,23 +447,38 @@ where
         let mut items = Vec::with_capacity(range.len());
         for index in range {
             let row = &rows[index];
-            let is_selected = selected.as_ref().map(|s| s == &row.id).unwrap_or(false);
+            let is_selected = row.selected
+                || selected.as_ref().map(|s| s == &row.id).unwrap_or(false);
             let on_row = on_row.clone();
-            items.push(
-                div()
-                    .id(SharedString::from(format!("row-{index}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h(px(ROW_HEIGHT))
-                    .w_full()
-                    .when(is_selected, |el| el.bg(p.accent_soft))
-                    .hover(|style| style.bg(p.hover))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        on_row(index, window, cx);
-                    })
-                    .children(row.cells.iter().zip(columns.iter()).map(|(cell, column)| {
-                        div()
+            let on_open = on_open.clone();
+            let on_context = on_context.clone();
+            let row_group = SharedString::from(format!("trow-{id}-{index}"));
+            let mut row_el = div()
+                .id(SharedString::from(format!("row-{id}-{index}")))
+                .relative()
+                .group(row_group.clone())
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(ROW_HEIGHT))
+                .w_full()
+                .when(is_selected, |el| el.bg(p.accent_soft))
+                .hover(|style| style.bg(p.hover))
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    on_row(
+                        index,
+                        MouseButton::Left,
+                        event.click_count,
+                        event.modifiers,
+                        window,
+                        cx,
+                    );
+                })
+                .children(row.cells.iter().zip(columns.iter()).enumerate().map(
+                    |(cell_index, (cell, column))| {
+                        let text_color = cell.color.unwrap_or(p.text);
+                        let on_open = on_open.clone();
+                        let mut cell_el = div()
                             .flex()
                             .items_center()
                             .when(column.flex, |el| el.flex_1().min_w(px(140.0)))
@@ -352,17 +486,87 @@ where
                             .px_2()
                             .when(column.numeric, |el| el.justify_end())
                             .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(12.0))
                             .font_family(if cell.mono { FONT_MONO } else { FONT_UI })
-                            .text_color(cell.color.unwrap_or(p.text))
-                            .child(cell.text.clone())
-                    })),
-            );
+                            .text_color(text_color);
+                        if cell_index == 0 {
+                            if let Some(open) = on_open {
+                                cell_el = cell_el
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                                        cx.stop_propagation();
+                                        open(index, event.modifiers, window, cx);
+                                    });
+                            }
+                        }
+                        let content = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .min_w_0()
+                            .when(cell.badge, |el| {
+                                el.px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.elevated)
+                                    .border_1()
+                                    .border_color(p.border)
+                            })
+                            .when_some(cell.icon, |el, icon_name| {
+                                el.child(icon(icon_name, 11.0, text_color))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(cell.text.clone()),
+                            );
+                        cell_el.child(content)
+                    },
+                ));
+            if let Some(context) = on_context.clone() {
+                // Hover affordance: a compact `...` action button that opens
+                // the same context menu as a right-click.
+                let context_button = context.clone();
+                row_el = row_el
+                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                        cx.stop_propagation();
+                        context(index, event.position, window, cx);
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("row-more-{id}-{index}")))
+                            .absolute()
+                            .right(px(4.0))
+                            .top(px(2.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(22.0))
+                            .h(px(18.0))
+                            .rounded(px(4.0))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.border_soft)
+                            .opacity(0.0)
+                            .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                            .hover(|s| s.bg(p.active))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                                cx.stop_propagation();
+                                context_button(index, event.position, window, cx);
+                            })
+                            .child(icon(IconName::Ellipsis, 11.0, p.text_muted)),
+                    );
+            }
+            items.push(row_el);
         }
         items
     })
     .flex_grow(1.0)
     .size_full()
+    .occlude()
     .track_scroll(&scroll),
         )
         .child(

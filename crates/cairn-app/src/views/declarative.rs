@@ -9,6 +9,7 @@
 //! Failure is always visible. A missing key, a schema from the wrong major, a
 //! tree that fails validation: each has its own message naming the key and the
 //! problem, because a blank panel is indistinguishable from a broken one.
+use cairn_ui::theme::px;
 
 use cairn_core::Context as CoreContext;
 use cairn_ext::value::HostBinding;
@@ -16,7 +17,7 @@ use cairn_ext::view::{self, Gap, KeyValueRow, Tone, ViewNode};
 use cairn_ext::{VIEW_SCHEMA, intern_key};
 use cairn_ui::theme::{FONT_MONO, palette};
 use cairn_ui::widget::badge;
-use gpui_kit::{AnyElement, Render, Rgba, SharedString, WeakEntity, div, prelude::*, px};
+use gpui_kit::{AnyElement, Render, Rgba, SharedString, WeakEntity, div, prelude::*};
 
 use crate::app::Cairn;
 
@@ -138,6 +139,7 @@ impl Render for DeclarativeView {
                     .flex_1()
                     .min_h_0()
                     .p(px(16.0))
+                    .occlude()
                     .overflow_y_scroll()
                     .child(body),
             )

@@ -674,7 +674,7 @@ pub struct Discovered {
 /// Ask the API server what it serves: `/api`, `/api/v1`, `/apis`, then each
 /// group's preferred version. This is exactly what `kubectl api-resources` does.
 pub fn discover(client: &KubeClient) -> Result<Vec<Discovered>, ClientError> {
-    let mut found = Vec::new();
+    let mut prefixes = Vec::new();
 
     if let Ok(core) = client.get("/api") {
         let versions: Vec<String> = core
@@ -687,7 +687,7 @@ pub fn discover(client: &KubeClient) -> Result<Vec<Discovered>, ClientError> {
             })
             .unwrap_or_default();
         for version in versions {
-            collect_resources(client, &format!("api/{version}"), &mut found);
+            prefixes.push(format!("api/{version}"));
         }
     }
 
@@ -713,11 +713,31 @@ pub fn discover(client: &KubeClient) -> Result<Vec<Discovered>, ClientError> {
                         .map(|s| s.to_string())
                 });
             if let Some(group_version) = version {
-                collect_resources(client, &format!("apis/{group_version}"), &mut found);
+                prefixes.push(format!("apis/{group_version}"));
             }
         }
     }
 
+    prefixes.sort();
+    prefixes.dedup();
+    let workers = prefixes.len().clamp(1, 8);
+    let queue = std::sync::Mutex::new(prefixes.into_iter());
+    let found = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        // API groups are independent; fanning out means one unresponsive
+        // aggregated API no longer delays discovery of every other group.
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let prefix = { queue.lock().unwrap().next() };
+                let Some(prefix) = prefix else { break };
+                let mut local = Vec::new();
+                collect_resources(client, &prefix, &mut local);
+                found.lock().unwrap().extend(local);
+            });
+        }
+    });
+
+    let mut found = found.into_inner().unwrap();
     found.sort_by(|a, b| a.kind.cmp(&b.kind));
     found.dedup_by(|a, b| a.kind == b.kind);
     Ok(found)

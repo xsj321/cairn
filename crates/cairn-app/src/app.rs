@@ -4,12 +4,14 @@
 //! content area on the right, a detail drawer over the content, a status bar
 //! under everything — because that shape is what a Kubernetes operator already
 //! has in their fingers.
+use cairn_ui::theme::px;
 
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext, Context, Entity, FocusHandle, InteractiveElement,
-    IntoElement, KeyBinding, MouseButton, Render, SharedString, Window, actions, div, prelude::*, px,
+    IntoElement, KeyBinding, MouseButton, Pixels, Point, Render, SharedString, Window,
+    WindowControlArea, actions, div, prelude::*,
 };
 use gpui_kit::assets::IconName;
 
@@ -20,7 +22,7 @@ use cairn_ui::theme::{
     palette,
 };
 use cairn_ui::widget::{
-    TabItem, badge, divider, dot, icon, icon_button, text_box::TextBox, vdivider,
+    TabItem, dot, icon, icon_button, text_box::TextBox, vdivider,
 };
 
 use crate::state::{Tab, TabKind, Workspace, mount_pane};
@@ -99,13 +101,12 @@ pub struct Cairn {
     /// and focused when a menu opens, so typing filters immediately.
     menu_query: Entity<TextBox>,
     menu: Menu,
+    /// Whether the pointer is over the cluster pill; drives the full-name hover.
+    cluster_hover: bool,
     detail: Option<Entity<views::detail::DetailView>>,
     /// Width of the drawer, remembered across runs. Dragging the left edge
     /// changes it; the content area takes the space back.
     detail_width: f32,
-    /// True until the operator drags the splitter. An automatic drawer starts
-    /// at half the content area instead of a fixed pixel width.
-    detail_auto: bool,
     /// Mouse-down origin and the width it started from, while a drag is active.
     drawer_drag: Option<(f32, f32)>,
     /// AI dock width, dragged from its left edge and remembered across runs.
@@ -118,9 +119,11 @@ pub struct Cairn {
     /// Last tab count the strip laid out, used to schedule one follow-up
     /// repaint so the arrow enabled state can see the new max offset.
     tab_count_seen: usize,
+    /// Open tab context menu: window-space position and the tab it targets.
+    tab_context: Option<(Point<Pixels>, SharedString)>,
+    /// Whether the tab overflow list is open.
+    tab_overflow: bool,
     toast: Option<(String, u8, Instant)>,
-    /// Live local port-forwards; children die when stopped or the app exits.
-    pub port_forwards: crate::port_forward::PortForwardManager,
     last_version: u64,
     /// Last connection-status revision seen, so a connection that succeeds or
     /// fails without moving an object still repaints.
@@ -134,6 +137,39 @@ pub struct Cairn {
     _ticker: gpui_kit::Task<()>,
 }
 
+/// Width of the resource-category rail. It expands to show labels next to the
+/// icons and remembers that choice in prefs.
+pub fn rail_width() -> f32 {
+    if crate::prefs::rail_expanded() {
+        148.0
+    } else {
+        RAIL_WIDTH
+    }
+}
+
+impl Cairn {
+    /// Whether the AI dock is currently visible; used by panes to reserve its
+    /// width when fitting columns.
+    pub fn ai_dock_visible(&self) -> bool {
+        self.ai_open
+    }
+}
+
+/// The same brand mark the desktop shortcut and taskbar show, drawn in the
+/// titlebar so the header and the taskbar agree.
+pub fn brand_icon(size: f32) -> AnyElement {
+    let image = std::sync::Arc::new(cairn_ui::theme::brand_image());
+    gpui_kit::img(image)
+        .w(px(size))
+        .h(px(size))
+        .rounded(px(size * 0.22))
+        .into_any_element()
+}
+
+fn ai_dock_width(viewport: f32) -> f32 {
+    if viewport < 1180.0 { 340.0 } else { 420.0 }
+}
+
 /// The AI dock's ceiling: keep 480 px for the table after the rail, sidebar
 /// and dock. The clamp keeps it usable on a narrow window.
 fn ai_max_width(viewport: f32, sidebar_open: bool) -> f32 {
@@ -142,57 +178,27 @@ fn ai_max_width(viewport: f32, sidebar_open: bool) -> f32 {
     } else {
         0.0
     };
-    (viewport - cairn_ui::theme::RAIL_WIDTH - sidebar - 480.0).clamp(300.0, 720.0)
+    (viewport - rail_width() - sidebar - 480.0).clamp(300.0, 720.0)
 }
 
-/// The widest the drawer may get without squeezing the table away. The rail,
-/// the sidebar and the AI dock are all outside the content area, so they all
-/// come off the viewport first; 360 px is the minimum left for the table.
-fn ai_dock_width(viewport: f32, ai_open: bool, preferred: f32) -> f32 {
-    if !ai_open {
-        return 0.0;
-    }
-    preferred.min(ai_max_width(viewport, true))
-}
-
-/// The drawer's default is half of the content area, not a fixed pixel value.
-/// The operator's drag is the only thing that replaces it with a stored width.
-fn drawer_width(
-    viewport: f32,
-    sidebar_open: bool,
-    ai_open: bool,
-    ai_preferred: f32,
-    detail_width: f32,
-    detail_auto: bool,
-) -> f32 {
+/// Width of the content area behind the drawer: viewport minus every fix
+/// chrome column. The drawer overlays this area and never squeezes it.
+fn content_area_width(viewport: f32, sidebar_open: bool, ai_open: bool) -> f32 {
     let sidebar = if sidebar_open {
         cairn_ui::theme::SIDEBAR_WIDTH
     } else {
         0.0
     };
-    let ai = ai_dock_width(viewport, ai_open, ai_preferred);
-    let content = viewport - cairn_ui::theme::RAIL_WIDTH - sidebar - ai;
-    let max = drawer_max_width(viewport, sidebar_open, ai_open);
-    if detail_auto {
-        (content * 0.5).clamp(crate::prefs::MIN_DETAIL_WIDTH, max)
-    } else {
-        detail_width.clamp(crate::prefs::MIN_DETAIL_WIDTH, max)
-    }
+    let ai = if ai_open { ai_dock_width(viewport) } else { 0.0 };
+    (viewport - rail_width() - sidebar - ai).max(320.0)
 }
 
-fn drawer_max_width(viewport: f32, sidebar_open: bool, ai_open: bool) -> f32 {
-    let sidebar = if sidebar_open {
-        cairn_ui::theme::SIDEBAR_WIDTH
-    } else {
-        0.0
-    };
-    let ai = if ai_open {
-        if viewport < 1180.0 { 340.0 } else { 420.0 }
-    } else {
-        0.0
-    };
-    (viewport - cairn_ui::theme::RAIL_WIDTH - sidebar - ai - 360.0)
-        .clamp(crate::prefs::MIN_DETAIL_WIDTH, 900.0)
+/// The drawer overlays the content area instead of taking layout width. It
+/// defaults to half of that area and can be dragged all the way to its full
+/// width.
+fn drawer_width_limits(viewport: f32, sidebar_open: bool, ai_open: bool) -> (f32, f32) {
+    let parent = content_area_width(viewport, sidebar_open, ai_open);
+    (parent * 0.5, parent)
 }
 
 /// The drag machinery needs a view to render, but resizing has no ghost: the
@@ -336,6 +342,44 @@ impl Cairn {
             }
         };
         let session_title = source.label();
+        // Open every other connectable kubeconfig context as a background
+        // session now, so switching clusters later does not pay the
+        // credential/discovery/first-sync cost again. Sessions whose context
+        // cannot be reached still show up and report their own status; the
+        // connection thread gives up after five retries. The simulator is an
+        // isolated mode, so it never opens real clusters in the background.
+        let eager_sessions: Vec<SessionSlot> = if matches!(
+            source,
+            cairn_kube::ClusterSource::Kubeconfig { .. }
+        ) {
+            contexts
+                .iter()
+                .filter(|context| context.name != session_title)
+                .map(|context| SessionSlot {
+                    title: context.name.clone(),
+                    workspace: Some(Workspace::new(cairn_kube::ClusterSource::from_context(context))),
+                    detail: None,
+                    ai_view: None,
+                    ai_open: false,
+                    section: Section::Cluster,
+                    last_version: 0,
+                    last_status: 0,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut sessions = vec![SessionSlot {
+            title: session_title.clone(),
+            workspace: None,
+            detail: None,
+            ai_view: None,
+            ai_open: false,
+            section: Section::Cluster,
+            last_version: 0,
+            last_status: 0,
+        }];
+        sessions.extend(eager_sessions);
         let workspace = Workspace::new(source);
         let palette_input = cx.new(|cx| TextBox::new("Type a command, resource or object…", cx));
         let menu_query = cx.new(|cx| TextBox::new("Search clusters or namespaces…", cx));
@@ -401,9 +445,9 @@ impl Cairn {
             palette_index: 0,
             menu_query,
             menu: Menu::None,
+            cluster_hover: false,
             detail: None,
             detail_width: crate::prefs::detail_width(),
-            detail_auto: crate::prefs::detail_auto(),
             drawer_drag: None,
             ai_width: crate::prefs::ai_width(),
             ai_drag: None,
@@ -411,22 +455,14 @@ impl Cairn {
             ai_view: None,
             tab_scroll: gpui_kit::ScrollHandle::new(),
             tab_count_seen: 0,
+            tab_context: None,
+            tab_overflow: false,
             toast: None,
-            port_forwards: crate::port_forward::PortForwardManager::new(),
             last_version: 0,
             last_status: 0,
             counter: 0,
             contexts,
-            sessions: vec![SessionSlot {
-                title: session_title,
-                workspace: None,
-                detail: None,
-                ai_view: None,
-                ai_open: false,
-                section: Section::Cluster,
-                last_version: 0,
-                last_status: 0,
-            }],
+            sessions,
             active_session: 0,
             _ticker: ticker,
         };
@@ -594,6 +630,47 @@ impl Cairn {
     }
 
     pub fn open(&mut self, kind: TabKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_with_seed(kind, None, None, false, window, cx);
+    }
+
+    /// Open the port-forward workspace with a resource target prefilled.
+    pub fn open_port_forward(
+        &mut self,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_with_seed(TabKind::PortForwards, Some(target), None, false, window, cx);
+    }
+
+    /// Open the forward pane from a listening port row: prefilled target and
+    /// port, starting the tunnel immediately.
+    pub fn open_port_forward_with_port(
+        &mut self,
+        target: String,
+        port: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_with_seed(
+            TabKind::PortForwards,
+            Some(target),
+            Some((port, port)),
+            true,
+            window,
+            cx,
+        );
+    }
+
+    fn open_with_seed(
+        &mut self,
+        kind: TabKind,
+        seed_target: Option<String>,
+        seed_forward: Option<(u16, u16)>,
+        seed_auto_start: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         crate::startup::note(format!("open pane {}", kind.key()));
         // The chat renderer is a dock, not a page: opening its manifest panel
         // toggles the Copilot-style right column instead of replacing the
@@ -650,10 +727,15 @@ impl Cairn {
             _ => self.section,
         };
         let key = kind.key();
-        if let Some(index) = self.workspace.has_tab(&key) {
-            self.workspace.active = Some(self.workspace.tabs[index].id.clone());
-            cx.notify();
-            return;
+        // A seeded auto-start forward opens its own pane/fiber even if another
+        // port-forward tab is already open; its target and ports are part of
+        // the new pane's configuration, and each tunnel owns its own inverse.
+        if !seed_auto_start {
+            if let Some(index) = self.workspace.has_tab(&key) {
+                self.workspace.active = Some(self.workspace.tabs[index].id.clone());
+                cx.notify();
+                return;
+            }
         }
         let weak = cx.entity().downgrade();
         // This constructor runs while the workbench entity is leased (at
@@ -663,6 +745,10 @@ impl Cairn {
         let seed = views::PaneSeed {
             cluster: self.workspace.cluster(),
             namespace: self.workspace.namespace.clone(),
+            target: seed_target,
+            forward_local: seed_forward.map(|(local, _)| local),
+            forward_remote: seed_forward.map(|(_, remote)| remote),
+            forward_auto_start: seed_auto_start,
         };
         let view = views::create(&kind, seed, weak, self.workspace.ctx.clone(), window, cx);
         self.counter += 1;
@@ -715,22 +801,6 @@ impl Cairn {
             None => self.detail = None,
         }
         cx.notify();
-    }
-
-    /// kubeconfig/context used to launch `kubectl port-forward`. The simulated
-    /// cluster has no API server to tunnel to.
-    pub fn port_forward_scope(&self) -> Result<(Option<String>, Option<String>), String> {
-        match &self.workspace.cluster_source {
-            cairn_kube::ClusterSource::Demo => {
-                Err("Port forwarding is unavailable for the simulated cluster".into())
-            }
-            cairn_kube::ClusterSource::None => Err("No cluster connected".into()),
-            cairn_kube::ClusterSource::Kubeconfig { path, context, .. } => Ok((
-                (!path.trim().is_empty()).then(|| path.clone()),
-                (!context.trim().is_empty()).then(|| context.clone()),
-            )),
-            cairn_kube::ClusterSource::Url { .. } => Ok((None, None)),
-        }
     }
 
     pub fn toast(&mut self, message: impl Into<String>, level: u8, cx: &mut Context<Self>) {
@@ -898,28 +968,6 @@ impl Cairn {
         self.workspace.cluster()
     }
 
-    pub fn has_drawer(&self) -> bool {
-        self.detail.is_some()
-    }
-
-    /// Width the drawer occupies at the given viewport, including its automatic
-    /// 50 percent default. Lists subtract this so their visible columns match
-    /// the space they actually have.
-    pub fn drawer_width_for(&self, viewport: f32) -> f32 {
-        drawer_width(
-            viewport,
-            self.sidebar_open,
-            self.ai_open,
-            self.ai_width,
-            self.detail_width,
-            self.detail_auto,
-        )
-    }
-
-    pub fn ai_width_for(&self, viewport: f32) -> f32 {
-        ai_dock_width(viewport, self.ai_open, self.ai_width)
-    }
-
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.workspace.runtime.refresh_all();
         self.last_version = 0;
@@ -936,14 +984,17 @@ impl Cairn {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
-        let width = drawer_width(
-            f32::from(window.viewport_size().width),
-            self.sidebar_open,
-            self.ai_open,
-            self.ai_width,
-            self.detail_width,
-            self.detail_auto,
-        );
+        let viewport = f32::from(window.viewport_size().width);
+        let (min_width, max_width) =
+            drawer_width_limits(viewport, self.sidebar_open, self.ai_open);
+        let parent = content_area_width(viewport, self.sidebar_open, self.ai_open);
+        let default_width = parent * 0.5;
+        let width = if self.detail_width <= 0.0 {
+            default_width
+        } else {
+            self.detail_width
+        }
+        .clamp(min_width, max_width);
         let handle = div()
             .id("drawer-resize")
             .absolute()
@@ -966,26 +1017,29 @@ impl Cairn {
                     // press does not leave the OS selection popup over the
                     // splitter while it is being dragged.
                     window.focus(&this.focus, cx);
-                    if this.detail_auto {
-                        this.detail_width = drawer_width(
-                            f32::from(window.viewport_size().width),
-                            this.sidebar_open,
-                            this.ai_open,
-                            this.ai_width,
-                            this.detail_width,
-                            true,
-                        );
-                        this.detail_auto = false;
+                    let viewport = f32::from(window.viewport_size().width);
+                    let parent =
+                        content_area_width(viewport, this.sidebar_open, this.ai_open);
+                    let (min_width, max_width) = drawer_width_limits(
+                        viewport,
+                        this.sidebar_open,
+                        this.ai_open,
+                    );
+                    let current = if this.detail_width <= 0.0 {
+                        parent * 0.5
+                    } else {
+                        this.detail_width
                     }
+                    .clamp(min_width, max_width);
                     this.drawer_drag =
-                        Some((f32::from(event.position.x), this.detail_width));
+                        Some((f32::from(event.position.x), current));
                     cx.notify();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.drawer_drag.take().is_some() {
+                    if this.drawer_drag.take().is_some() && this.detail_width > 0.0 {
                         crate::prefs::set_detail_width(this.detail_width);
                     }
                     cx.notify();
@@ -1000,25 +1054,33 @@ impl Cairn {
                     // Dragging the left edge right makes the drawer narrower,
                     // so the delta is inverted.
                     let delta = origin - f32::from(event.event.position.x);
-                    let max = drawer_max_width(
+                    let (min, max) = drawer_width_limits(
                         f32::from(window.viewport_size().width),
                         this.sidebar_open,
                         this.ai_open,
                     );
-                    let next = (start + delta).clamp(crate::prefs::MIN_DETAIL_WIDTH, max);
+                    let next = (start + delta).clamp(min, max);
                     if (next - this.detail_width).abs() > 0.5 {
                         this.detail_width = next;
+                        // Persist while dragging: the pointer is usually over
+                        // the drawer or content when released, so the handle
+                        // itself does not receive that mouse-up event.
+                        crate::prefs::set_detail_width(next);
                         cx.notify();
                     }
                 }),
             );
 
         div()
-            .relative()
+            .id("detail-drawer")
+            .absolute()
+            .top(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .occlude()
             .flex()
             .flex_col()
             .w(px(width))
-            .flex_shrink_0()
             .h_full()
             .child(views::detail::panel(detail, cx))
             // Last and absolute: the strip straddles the border, painting over
@@ -1669,6 +1731,19 @@ impl Render for Cairn {
                 window.scale_factor()
             );
         }
+        // Auto UI scale follows the logical display height, so moving the
+        // window onto a 4K or 1080p display re-scales the workbench without a
+        // restart. An explicit setting is left alone.
+        if crate::prefs::ui_scale() <= 0.0 {
+            let logical_height = window
+                .display(cx)
+                .map(|display| f32::from(display.bounds().size.height))
+                .unwrap_or_else(|| f32::from(window.viewport_size().height));
+            let auto = cairn_ui::theme::auto_scale_for_height(logical_height);
+            if (cairn_ui::theme::ui_scale() - auto).abs() > 0.001 {
+                cairn_ui::theme::set_ui_scale(auto);
+            }
+        }
         let p = palette(cx);
         let cluster = self.workspace.cluster();
         let info = cluster.as_ref().map(|c| c.info().clone());
@@ -1678,7 +1753,7 @@ impl Render for Cairn {
         let toast = self
             .toast
             .clone()
-            .filter(|(_, _, at)| at.elapsed() < Duration::from_secs(4));
+            .filter(|(_, _, at)| at.elapsed() < std::time::Duration::from_secs(4));
 
         // The window owns its size: `viewport_size()` is already in logical
         // pixels and GPUI applies the display scale when it lays out and draws.
@@ -1765,14 +1840,16 @@ impl Render for Cairn {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(self.session_bar(cx))
                             .child(self.tabstrip(cx))
                             .child(
                                 div()
+                                    .relative()
                                     .flex()
                                     .flex_row()
                                     .flex_1()
+                                    .min_w_0()
                                     .min_h_0()
+                                    .overflow_hidden()
                                     .child(self.content(window, cx))
                                     .when_some(self.detail.clone(), |el, detail| {
                                         el.child(self.drawer(detail, window, cx))
@@ -1794,10 +1871,9 @@ impl Render for Cairn {
                             .right(px(0.0))
                             .child(self.topbar(info.as_ref(), &ns_label, status, cx)),
                     )
+                    .when_some(self.tab_context_menu(cx), |el, menu| el.child(menu))
                     .when(self.palette_open, |el| el.child(self.palette(window, cx))),
             )
-            // Last in paint order, above the workbench and drawers, so action
-            // feedback such as a failed port-forward is always visible.
             .when_some(toast, |el, (message, level, _)| {
                 el.child(
                     div()
@@ -1842,6 +1918,8 @@ impl Cairn {
         // would be wrong for as long as a slow cluster takes to answer.
         let connecting = info.is_some() && status.is_connecting();
         let name = info.map(|i| i.name.clone()).unwrap_or_else(|| "disconnected".into());
+        let alias = crate::prefs::cluster_alias(&name);
+        let display_name = alias.clone().unwrap_or_else(|| name.clone());
         let server = info.map(|i| i.server.clone()).unwrap_or_default();
         let namespace = namespace_label.to_string();
 
@@ -1858,47 +1936,52 @@ impl Cairn {
             .border_color(p.border)
             .child(
                 div()
+                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .w(px(RAIL_WIDTH + SIDEBAR_WIDTH - 14.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(6.0))
-                            .bg(p.accent)
-                            .child(icon(IconName::Boxes, 13.0, gpui_kit::rgb(0x0b0e13))),
-                    )
+                    .w(px(if self.sidebar_open {
+                        SIDEBAR_WIDTH - 14.0
+                    } else {
+                        132.0
+                    }))
+                    .child(brand_icon(22.0))
                     .child(
                         div()
                             .text_size(px(13.5))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child("Cairn"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(p.text_faint)
-                            .child("KUBERNETES IDE"),
                     ),
             )
-            .child(div().flex_1())
-            // cluster pill
+            .child(div().flex_1().min_w(px(8.0)))
+            // Centre group: cluster, server, namespace. Aligned as one cluster
+            // of controls with uniform spacing rather than scattered pills.
             .child(
                 div()
                     .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .min_w_0()
                     .child(
                         div()
-                            .id("cluster-pill")
+                            .flex()
+                            .child(
+                                div()
+                                    .id("cluster-pill")
+                            .relative()
                             .flex()
                             .items_center()
                             .gap(px(7.0))
                             .h(px(28.0))
+                            .max_w(px(280.0))
                             .px(px(9.0))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if this.cluster_hover != *hovered {
+                                    this.cluster_hover = *hovered;
+                                    cx.notify();
+                                }
+                            }))
                             .rounded(px(6.0))
                             .bg(p.elevated)
                             .border_1()
@@ -1924,9 +2007,11 @@ impl Cairn {
                             ))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(12.0))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .child(name),
+                                    .child(display_name.clone()),
                             )
                             .when(!status.sync.is_empty(), |el| {
                                 el.child(
@@ -1955,7 +2040,27 @@ impl Cairn {
                                         ),
                                 )
                             })
-                            .child(icon(IconName::ChevronDown, 12.0, p.text_faint)),
+                            .child(icon(IconName::ChevronDown, 12.0, p.text_faint))
+                            .when(self.cluster_hover && self.menu != Menu::Cluster, |el| {
+                                el.child(
+                                    div()
+                                        .id("cluster-full-name")
+                                        .absolute()
+                                        .top(px(32.0))
+                                        .left(px(0.0))
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(5.0))
+                                        .bg(p.elevated)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .text_size(px(11.0))
+                                        .text_color(p.text)
+                                        .whitespace_nowrap()
+                                        .occlude()
+                                        .child(name.clone()),
+                                )
+                            }),
                     )
                     // Anchored to the pill it belongs to, painted above the
                     // workbench: `deferred` is what stops the content below from
@@ -1966,35 +2071,7 @@ impl Cairn {
             )
             .child(
                 div()
-                    .flex()
-                    .child(
-                        div()
-                            .id("namespace-pill")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .h(px(28.0))
-                            .px(px(9.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.hover))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                                let next = if this.menu == Menu::Namespace { Menu::None } else { Menu::Namespace };
-                                this.open_menu(next, window, cx);
-                            }))
-                            .child(icon(IconName::Folder, 12.0, p.text_faint))
-                            .child(div().text_size(px(11.5)).text_color(p.text_muted).child(namespace))
-                            .child(icon(IconName::ChevronDown, 12.0, p.text_faint)),
-                    )
-                    .when(self.menu == Menu::Namespace, |el| {
-                        el.child(self.menu_overlay(cx))
-                    }),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
+                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -2003,6 +2080,44 @@ impl Cairn {
                     .text_color(p.text_faint)
                     .child(server),
             )
+            .child(
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .id("namespace-pill")
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h(px(30.0))
+                            .px(px(11.0))
+                            .rounded(px(7.0))
+                            .bg(p.accent_soft)
+                            .border_1()
+                            .border_color(p.accent)
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(p.accent).bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                let next = if this.menu == Menu::Namespace { Menu::None } else { Menu::Namespace };
+                                this.open_menu(next, window, cx);
+                            }))
+                            .child(icon(IconName::Folder, 13.0, p.accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(namespace),
+                            )
+                            .child(icon(IconName::ChevronDown, 12.0, p.accent))
+                            .when(self.menu == Menu::Namespace, |el| {
+                                el.child(self.menu_overlay(cx))
+                            }),
+                    ),
+            ),
+            )
+            .child(div().flex_1())
             .child(
                 div()
                     .id("ai-toggle")
@@ -2045,6 +2160,60 @@ impl Cairn {
                 p.text_muted,
                 cx.listener(|this, _, window, cx| this.open(TabKind::Settings, window, cx)),
             ))
+            // Custom window controls: the native titlebar is hidden so the
+            // header can share the app's own panel colour and border.
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .ml(px(4.0))
+                    .child(
+                        div()
+                            .id("win-min")
+                            .window_control_area(WindowControlArea::Min)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(30.0))
+                            .h(px(26.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .on_click(|_, window, _| window.minimize_window())
+                            .child(icon(IconName::Minus, 13.0, p.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .id("win-max")
+                            .window_control_area(WindowControlArea::Max)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(30.0))
+                            .h(px(26.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .on_click(|_, window, _| window.zoom_window())
+                            .child(icon(IconName::Square, 12.0, p.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .id("win-close")
+                            .window_control_area(WindowControlArea::Close)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(30.0))
+                            .h(px(26.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.danger))
+                            .on_click(|_, window, _| window.remove_window())
+                            .child(icon(IconName::X, 14.0, p.text_muted)),
+                    ),
+            )
     }
 
     /// Open a topbar menu with a clean search field focused. Switching menus
@@ -2088,12 +2257,19 @@ impl Cairn {
                     });
                 }
                 for context in &self.contexts {
-                    if !matches(&context.name, Some(&context.server)) {
+                    let alias = crate::prefs::cluster_alias(&context.name);
+                    let label = alias.clone().unwrap_or_else(|| context.name.clone());
+                    let detail = if alias.is_some() {
+                        format!("{} · {}", context.name, context.server)
+                    } else {
+                        context.server.clone()
+                    };
+                    if !matches(&label, Some(&detail)) {
                         continue;
                     }
                     rows.push(MenuRow {
-                        label: context.name.clone(),
-                        detail: Some(context.server.clone()),
+                        label,
+                        detail: Some(detail),
                         active: current
                             .as_ref()
                             .map(|info| info.name == context.name)
@@ -2116,12 +2292,19 @@ impl Cairn {
                     });
                 }
                 for context in &self.contexts {
-                    if !matches(&context.name, Some(&context.server)) {
+                    let alias = crate::prefs::cluster_alias(&context.name);
+                    let label = alias.clone().unwrap_or_else(|| context.name.clone());
+                    let detail = if alias.is_some() {
+                        format!("{} · {}", context.name, context.server)
+                    } else {
+                        context.server.clone()
+                    };
+                    if !matches(&label, Some(&detail)) {
                         continue;
                     }
                     rows.push(MenuRow {
-                        label: context.name.clone(),
-                        detail: Some(context.server.clone()),
+                        label,
+                        detail: Some(detail),
                         active: false,
                         icon: IconName::Server,
                         action: MenuAction::NewSession(context.name.clone()),
@@ -2179,17 +2362,14 @@ impl Cairn {
         }
         div()
             .id("menu-overlay")
-            // The popover paints over the workbench; it must also own pointer
-            // and wheel hit-testing, otherwise scrolling a long context or
-            // namespace list also scrolls the resource table underneath.
             .occlude()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
             .absolute()
             // Relative to the pill that opened it: the wrapper around each pill
             // is the containing block, so the menu drops from the button the
             // operator clicked instead of floating at a fixed offset.
             .top(px(34.0))
-            .left(px(0.0))
+            .when(self.menu == Menu::Namespace, |el| el.right(px(0.0)))
+            .when(self.menu != Menu::Namespace, |el| el.left(px(0.0)))
             .w(px(360.0))
             .rounded(px(8.0))
             .bg(p.elevated)
@@ -2209,6 +2389,7 @@ impl Cairn {
             .child(
                 div()
                     .id("menu-list")
+                    .occlude()
                     .max_h(px(340.0))
                     .overflow_y_scroll()
                     .children(rows.into_iter().enumerate().map(|(index, row)| {
@@ -2323,6 +2504,22 @@ impl Cairn {
         match action {
             MenuAction::Demo => self.connect(cairn_kube::ClusterSource::Demo, cx),
             MenuAction::Context(name) => {
+                if self
+                    .workspace
+                    .cluster()
+                    .map(|cluster| cluster.info().name == name)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                if let Some(index) = self
+                    .sessions
+                    .iter()
+                    .position(|slot| slot.title == name && slot.workspace.is_some())
+                {
+                    self.switch_session(index, cx);
+                    return;
+                }
                 let found = cairn_kube::kubeconfig::discover()
                     .into_iter()
                     .find(|candidate| candidate.name == name);
@@ -2365,6 +2562,7 @@ impl Cairn {
 
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let expanded = crate::prefs::rail_expanded();
         let sections = [
             Section::Cluster,
             Section::Workloads,
@@ -2375,12 +2573,16 @@ impl Cairn {
             Section::Extend,
         ];
         div()
+            .id("section-rail")
+            .occlude()
             .flex()
             .flex_col()
             .items_center()
-            .w(px(RAIL_WIDTH))
+            .w(px(rail_width()))
+            .h_full()
             .flex_shrink_0()
             .py(px(8.0))
+            .px(px(6.0))
             .gap(px(2.0))
             .bg(p.bg)
             .border_r_1()
@@ -2390,13 +2592,17 @@ impl Cairn {
                 div()
                     .id(SharedString::from(format!("rail-{}", section.label())))
                     .flex()
+                    .flex_row()
                     .items_center()
-                    .justify_center()
-                    .w(px(38.0))
+                    .justify_start()
+                    .gap(px(9.0))
+                    .w_full()
                     .h(px(36.0))
+                    .when(expanded, |el| el.px(px(10.0)))
+                    .when(!expanded, |el| el.justify_center())
                     .rounded(px(7.0))
                     .cursor_pointer()
-                    .when(active, |el| el.bg(p.elevated).text_color(p.text))
+                    .when(active, |el| el.bg(p.accent_soft).text_color(p.text))
                     .when(!active, |el| el.hover(|s| s.bg(p.hover)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         this.section = section;
@@ -2407,7 +2613,49 @@ impl Cairn {
                         16.0,
                         if active { p.accent } else { p.text_faint },
                     ))
+                    .when(expanded, |el| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(if active { p.text } else { p.text_muted })
+                                .child(section.label()),
+                        )
+                    })
             }))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("rail-toggle")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .w_full()
+                    .h(px(32.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        crate::prefs::set_rail_expanded(!crate::prefs::rail_expanded());
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if expanded { IconName::ChevronLeft } else { IconName::ChevronRight },
+                        14.0,
+                        p.text_faint,
+                    ))
+                    .when(expanded, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(p.text_faint)
+                                .child("Collapse"),
+                        )
+                    }),
+            )
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2461,10 +2709,10 @@ impl Cairn {
                             .id(SharedString::from(format!("nav-{label}")))
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .h(px(28.0))
-                            .px(px(7.0))
-                            .rounded(px(5.0))
+                            .gap(px(9.0))
+                            .h(px(30.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
                             .cursor_pointer()
                             .when(active, |el| el.bg(p.elevated))
                             .hover(|s| s.bg(p.hover))
@@ -2475,6 +2723,8 @@ impl Cairn {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(12.0))
                                     .text_color(if active { p.text } else { p.text_muted })
                                     .child(label),
@@ -2549,200 +2799,114 @@ impl Cairn {
             )
     }
 
-    /// The cluster hotbar: one chip per open session, plus a way to open more.
-    /// A chip is a whole context kept alive, not a filter over one connection.
-    fn session_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Tab context menu, rendered from the page root so it paints above the
+    /// workbench content instead of being occluded by the active tab.
+    fn tab_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (position, id) = self.tab_context.clone()?;
         let p = palette(cx);
-        let count = self.sessions.len();
-        let chips: Vec<AnyElement> = self
-            .sessions
+        let weak_close = cx.entity().downgrade();
+        let weak_others = cx.entity().downgrade();
+        let weak_all = cx.entity().downgrade();
+        let close_id = id.clone();
+        let others_ids: Vec<String> = self
+            .workspace
+            .tabs
             .iter()
-            .enumerate()
-            .map(|(index, slot)| {
-                let active = index == self.active_session;
-                let weak_switch = cx.entity().downgrade();
-                let weak_close = cx.entity().downgrade();
-                let title = slot.title.clone();
-                div()
-                    .id(SharedString::from(format!("session-{index}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .h(px(22.0))
-                    .px(px(8.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .when(active, |el| el.bg(p.elevated))
-                    .hover(|style| style.bg(p.hover))
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let _ =
-                            weak_switch.update(cx, |this, cx| this.switch_session(index, cx));
-                    })
-                    .child(dot(if active { p.success } else { p.text_faint }, 5.0))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(if active { p.text } else { p.text_muted })
-                            .child(title),
-                    )
-                    .when(count > 1, |el| {
-                        el.child(
-                            div()
-                                .id(SharedString::from(format!("session-close-{index}")))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(14.0))
-                                .h(px(14.0))
-                                .rounded(px(3.0))
-                                .text_size(px(11.0))
-                                .text_color(p.text_faint)
-                                .hover(|style| {
-                                    style.bg(p.danger).text_color(gpui_kit::rgb(0x0b0e13))
-                                })
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = weak_close
-                                        .update(cx, |this, cx| this.close_session(index, cx));
-                                })
-                                .child("×"),
-                        )
-                    })
-                    .into_any_element()
-            })
+            .filter(|tab| !tab.pinned && tab.id != id.as_ref())
+            .map(|tab| tab.id.clone())
             .collect();
-
-        // Extension panels the operator pinned. They are destinations, not
-        // sessions: clicking one opens its tab in the active session, and a
-        // pinned entry whose extension is disabled simply does not render.
-        let pinned_keys = crate::prefs::pinned_panels();
-        let panels = self.workspace.panels();
-        let pinned: Vec<AnyElement> = pinned_keys
+        let all_ids: Vec<String> = self
+            .workspace
+            .tabs
             .iter()
-            .filter_map(|key| {
-                let (extension, panel_id) = key.split_once('/')?;
-                let entry = panels
-                    .iter()
-                    .find(|p| {
-                        p.enabled && p.extension == extension && p.panel.id == panel_id
-                    })?;
-                let title = entry.panel.title.clone();
-                let icon_name = panel_icon(&entry.panel.icon);
-                let extension = entry.extension.clone();
-                let panel = entry.panel.id.clone();
-                let renderer = entry.panel.renderer_id().to_string();
-                let key = key.clone();
-                let weak_close = cx.entity().downgrade();
-                Some(
-                    // The chip is a container without a handler: the title
-                    // area opens and the × unpins. Nesting both handlers made
-                    // the parent capture the click first, so × opened the tab
-                    // instead of removing it.
-                    div()
-                        .id(SharedString::from(format!("pinned-{key}")))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .h(px(22.0))
-                        .px(px(7.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.hover))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("open-{key}")))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .on_mouse_down(MouseButton::Left, cx.listener({
-                                    let extension = extension.clone();
-                                    let panel = panel.clone();
-                                    let title = title.clone();
-                                    let renderer = renderer.clone();
-                                    move |this, _, window, cx| {
-                                        this.open(
-                                            TabKind::ExtensionPanel {
-                                                extension: extension.clone(),
-                                                panel: panel.clone(),
-                                                title: title.clone(),
-                                                renderer: renderer.clone(),
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }))
-                                .child(icon(icon_name, 11.0, p.cyan))
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(p.text_muted)
-                                        .child(title),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("unpin-{key}")))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(13.0))
-                                .h(px(13.0))
-                                .rounded(px(3.0))
-                                .text_size(px(10.0))
-                                .text_color(p.text_faint)
-                                .hover(|style| style.bg(p.danger).text_color(p.text))
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    let _ = weak_close.update(cx, |this, cx| {
-                                        this.set_panel_pinned(&key, false, cx);
-                                    });
-                                })
-                                .child("×"),
-                        )
-                        .into_any_element(),
-                )
-            })
+            .filter(|tab| !tab.pinned)
+            .map(|tab| tab.id.clone())
             .collect();
-
-        div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .h(px(28.0))
-            .px(px(8.0))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(p.border_soft)
-            .children(chips)
-            .when(!pinned.is_empty(), |el| {
-                el.child(div().w(px(1.0)).h(px(14.0)).bg(p.border_soft).mx(px(3.0)))
-            })
-            .children(pinned)
-            .child(div().flex_1())
+        let menu = div()
+            .id("tab-context-menu")
+            .occlude()
+            .w(px(190.0))
+            .p(px(4.0))
+            .rounded(px(8.0))
+            .bg(p.elevated)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.tab_context = None;
+                cx.notify();
+            }))
             .child(
                 div()
-                    .id("session-add")
+                    .id("tab-context-close")
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .rounded(px(4.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
                     .cursor_pointer()
                     .hover(|style| style.bg(p.hover))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                        let next = if this.menu == Menu::AddSession {
-                            Menu::None
-                        } else {
-                            Menu::AddSession
-                        };
-                        if next == Menu::AddSession {
-                            this.contexts = cairn_kube::kubeconfig::discover();
-                        }
-                        this.open_menu(next, window, cx);
-                    }))
-                    .child(icon(IconName::Plus, 12.0, p.text_faint)),
+                    .text_size(px(11.5))
+                    .text_color(p.text)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_close.update(cx, |this, cx| {
+                            this.tab_context = None;
+                            this.close(&close_id, cx);
+                        });
+                    })
+                    .child("Close tab"),
             )
+            .child(
+                div()
+                    .id("tab-context-others")
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(11.5))
+                    .text_color(p.text)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_others.update(cx, |this, cx| {
+                            this.tab_context = None;
+                            for id in &others_ids {
+                                this.close(id, cx);
+                            }
+                        });
+                    })
+                    .child("Close others"),
+            )
+            .child(
+                div()
+                    .id("tab-context-all")
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(11.5))
+                    .text_color(p.text)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_all.update(cx, |this, cx| {
+                            this.tab_context = None;
+                            for id in &all_ids {
+                                this.close(id, cx);
+                            }
+                        });
+                    })
+                    .child("Close all"),
+            );
+        Some(
+            gpui_kit::anchored()
+                .position(position)
+                .snap_to_window()
+                .child(menu)
+                .into_any_element(),
+        )
     }
 
     fn tabstrip(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2776,8 +2940,77 @@ impl Cairn {
         let active = self.workspace.active.clone();
         let weak_select = cx.entity().downgrade();
         let weak_close = weak_select.clone();
-        let tab_scroll = self.tab_scroll.clone();
+        let weak_context = cx.entity().downgrade();
+        let weak_overflow = cx.entity().downgrade();
         let tab_palette = palette(cx);
+        let all_tabs: Vec<(SharedString, String, bool)> = self
+            .workspace
+            .tabs
+            .iter()
+            .map(|tab| {
+                (
+                    SharedString::from(tab.id.clone()),
+                    tab.title.clone(),
+                    tab.id == active.as_deref().unwrap_or(""),
+                )
+            })
+            .collect();
+        let overflow = self.tab_overflow.then(|| {
+            let p = tab_palette;
+            let weak = cx.entity().downgrade();
+            let ids = all_tabs.clone();
+            div()
+                .id("tabs-overflow-menu")
+                .occlude()
+                .absolute()
+                .top(px(TABBAR_HEIGHT))
+                .right(px(44.0))
+                .w(px(260.0))
+                .max_h(px(320.0))
+                .overflow_y_scroll()
+                .p(px(4.0))
+                .rounded(px(8.0))
+                .bg(p.elevated)
+                .border_1()
+                .border_color(p.border)
+                .shadow_lg()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.tab_overflow = false;
+                    cx.notify();
+                }))
+                .children(ids.into_iter().map(move |(id, title, is_active)| {
+                    let weak = weak.clone();
+                    let select_id = id.clone();
+                    div()
+                        .id(SharedString::from(format!("overflow-{id}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .when(is_active, |el| el.bg(p.accent_soft))
+                        .hover(|style| style.bg(p.hover))
+                        .text_size(px(12.0))
+                        .text_color(p.text)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(title),
+                        )
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.workspace.active = Some(select_id.to_string());
+                                this.tab_overflow = false;
+                                cx.notify();
+                            });
+                        })
+                }))
+        });
+        let tab_scroll = self.tab_scroll.clone();
         let tabs_weak = cx.entity().downgrade();
         let offset = f32::from(tab_scroll.offset().x);
         let max_offset = f32::from(tab_scroll.max_offset().x);
@@ -2813,6 +3046,7 @@ impl Cairn {
                 .child(cairn_ui::widget::icon(icon_name, 11.0, if enabled { tab_palette.text_muted } else { tab_palette.text_faint.opacity(0.35) }))
         };
         div()
+            .relative()
             .flex()
             .flex_row()
             .items_end()
@@ -2841,6 +3075,12 @@ impl Cairn {
                                 this.close(&id, cx);
                             });
                         },
+                        move |id: SharedString, position: Point<Pixels>, _window: &mut Window, cx: &mut App| {
+                            let _ = weak_context.update(cx, |this, cx| {
+                                this.tab_context = Some((position, id));
+                                cx.notify();
+                            });
+                        },
                     )),
             )
             .child(arrow("tabs-right", IconName::ChevronRight, can_right, 160.0, tab_scroll))
@@ -2851,21 +3091,34 @@ impl Cairn {
                     .h(px(TABBAR_HEIGHT))
                     .pr(px(8.0))
                     .gap(px(2.0))
+                    .child(
+                        div()
+                            .id("tabs-overflow")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(palette(cx).hover))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = weak_overflow.update(cx, |this, cx| {
+                                    this.tab_overflow = !this.tab_overflow;
+                                    cx.notify();
+                                });
+                            })
+                            .child(icon(IconName::Ellipsis, 14.0, palette(cx).text_faint)),
+                    )
                     .child(icon_button(
                         "refresh-all",
                         IconName::RefreshCw,
                         "Refresh",
                         palette(cx).text_faint,
                         cx.listener(|this, _, _, cx| this.refresh(cx)),
-                    ))
-                    .child(icon_button(
-                        "new-pane",
-                        IconName::Plus,
-                        "Catalog",
-                        palette(cx).text_faint,
-                        cx.listener(|this, _, window, cx| this.open(TabKind::Catalog, window, cx)),
                     )),
             )
+            .when_some(overflow, |el, menu| el.child(menu))
     }
 
     /// The Copilot-style right dock. It participates in the flex row, so the
@@ -2985,6 +3238,18 @@ impl Cairn {
             .filter(|f| f.is_active())
             .count();
         let info = self.workspace.cluster().map(|c| c.info().clone());
+        let cluster_name = info
+            .as_ref()
+            .map(|i| {
+                crate::prefs::cluster_alias(&i.name).unwrap_or_else(|| i.name.clone())
+            })
+            .unwrap_or_else(|| "—".into());
+        let namespace = self.workspace.namespace_label();
+        let tab_title = self
+            .workspace
+            .active_tab()
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
         div()
             .flex()
             .flex_row()
@@ -3006,10 +3271,35 @@ impl Cairn {
                 },
                 6.0,
             ))
+            .child(
+                div()
+                    .max_w(px(150.0))
+                    .truncate()
+                    .text_color(p.text)
+                    .child(cluster_name),
+            )
+            .child(div().text_color(p.text_faint).child("·"))
             .child(div().child(
                 info.map(|i| if i.version.is_empty() { "connecting…".to_string() } else { i.version })
                     .unwrap_or_else(|| "—".into()),
             ))
+            .child(vdivider())
+            .child(
+                div()
+                    .max_w(px(130.0))
+                    .truncate()
+                    .child(namespace),
+            )
+            .when(!tab_title.is_empty(), |el| {
+                el.child(div().text_color(p.text_faint).child("·"))
+                    .child(
+                        div()
+                            .max_w(px(180.0))
+                            .truncate()
+                            .text_color(p.text)
+                            .child(tab_title),
+                    )
+            })
             .child(vdivider())
             .child(div().child(format!(
                 "{} nodes · {} pods · {} namespaces",
@@ -3229,24 +3519,8 @@ fn kind_color_for(kind: &TabKind, p: cairn_ui::Palette) -> gpui_kit::Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::{dedupe_session_title, drawer_width, palette_match_score};
+    use super::{dedupe_session_title, palette_match_score};
     use std::collections::BTreeMap;
-
-    #[test]
-    fn an_automatic_drawer_takes_half_the_content_area() {
-        let viewport = 1440.0;
-        let width = drawer_width(viewport, true, false, 420.0, 440.0, true);
-        let content = viewport
-            - cairn_ui::theme::RAIL_WIDTH
-            - cairn_ui::theme::SIDEBAR_WIDTH;
-        assert_eq!(width, content * 0.5);
-    }
-
-    #[test]
-    fn a_dragged_drawer_keeps_its_own_width() {
-        let width = drawer_width(1440.0, true, false, 420.0, 512.0, false);
-        assert_eq!(width, 512.0);
-    }
 
     #[test]
     fn duplicate_session_titles_get_an_ordinal() {

@@ -2,11 +2,12 @@
 //!
 //! Both render through `uniform_list`, so a 20 000-line manifest or a busy log
 //! stream costs the same as a short one.
+use crate::theme::px;
 
 use gpui_kit::base::{SelectableText, TextSelectionHandle};
 use gpui_kit::{
     App, FontWeight, Rgba, SharedString, TextStyleRefinement, UniformListScrollHandle, div,
-    prelude::*, px, uniform_list,
+    prelude::*, uniform_list,
 };
 
 use crate::theme::{FONT_MONO, palette};
@@ -133,6 +134,7 @@ pub fn code_body(
             })
             .flex_grow(1.0)
             .size_full()
+            .occlude()
             .track_scroll(&scroll),
         ])
 }

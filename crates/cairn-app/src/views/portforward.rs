@@ -11,10 +11,11 @@
 //! DEMO has no pod to forward to, so the pane refuses to start one instead of
 //! inventing a simulation (§6.1). A forward that already reached the cluster
 //! is an emission: stopping it cannot undo the bytes that were proxied.
+use cairn_ui::theme::px;
 
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -26,8 +27,7 @@ use cairn_ui::theme::{FONT_MONO, RADIUS, palette};
 use cairn_ui::widget::{TextBox, icon};
 use gpui_kit::{
     AnyElement, App, Entity, MouseButton, Render, SharedString, WeakEntity, Window, div,
-    prelude::*, px,
-};
+    prelude::*, };
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
@@ -36,7 +36,10 @@ use crate::views::PaneSeed;
 #[derive(Debug, Default)]
 struct ForwardStatus {
     lines: Vec<String>,
+    /// A kubectl child process is currently running.
     alive: bool,
+    /// kubectl printed `Forwarding from`, so the local listener is accepting.
+    ready: bool,
 }
 
 /// The configuration bound into one port-forward component. `Debug` is part of
@@ -50,11 +53,6 @@ struct ForwardConfig {
     local_port: u16,
     remote_port: u16,
     status: Arc<Mutex<ForwardStatus>>,
-}
-
-struct ChildProcess {
-    child: Child,
-    threads: Vec<JoinHandle<()>>,
 }
 
 /// One running forward, kept by the pane. The `Fiber` handle is what makes
@@ -97,15 +95,23 @@ impl PortForwardView {
             box_state.set_text(namespace_value, cx);
             box_state
         });
-        let target = cx.new(|cx| TextBox::new("pod name (service/ also works)", cx));
+        let target = cx.new(|cx| {
+            let mut box_state = TextBox::new("pod name (service/ also works)", cx);
+            if let Some(value) = seed.target.clone() {
+                box_state.set_text(value, cx);
+            }
+            box_state
+        });
+        let local_value = seed.forward_local.unwrap_or(8080).to_string();
+        let remote_value = seed.forward_remote.unwrap_or(80).to_string();
         let local = cx.new(|cx| {
             let mut box_state = TextBox::new("local port", cx);
-            box_state.set_text("8080", cx);
+            box_state.set_text(local_value, cx);
             box_state
         });
         let remote = cx.new(|cx| {
             let mut box_state = TextBox::new("remote port", cx);
-            box_state.set_text("80", cx);
+            box_state.set_text(remote_value, cx);
             box_state
         });
 
@@ -140,6 +146,16 @@ impl PortForwardView {
             }
         });
         view._ticker = Some(poll);
+        if seed.forward_auto_start {
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let _ = weak.update(cx, |this, cx| this.start(cx));
+            })
+            .detach();
+        }
         view
     }
 
@@ -178,8 +194,33 @@ impl PortForwardView {
                 return;
             }
         };
-        if target.contains('/') && !target.starts_with("pod/") && !target.starts_with("service/") {
-            self.error = Some("Target must be a pod name, `pod/<name>` or `service/<name>`.".into());
+        let valid_target = if target.starts_with('-') {
+            false
+        } else if let Some((kind, name)) = target.split_once('/') {
+            !name.is_empty()
+                && matches!(
+                    kind,
+                    "pod"
+                        | "po"
+                        | "pods"
+                        | "service"
+                        | "svc"
+                        | "services"
+                        | "deployment"
+                        | "deploy"
+                        | "deployments"
+                        | "replicaset"
+                        | "rs"
+                        | "replicasets"
+                )
+        } else {
+            !target.is_empty()
+        };
+        if !valid_target {
+            self.error = Some(
+                "Target must be a pod name or TYPE/NAME (pod, service, deployment or replicaset)."
+                    .into(),
+            );
             cx.notify();
             return;
         }
@@ -188,10 +229,18 @@ impl PortForwardView {
             cx.notify();
             return;
         }
+        if std::net::TcpListener::bind(("127.0.0.1", local_port)).is_err() {
+            self.error = Some(format!(
+                "Local port {local_port} on 127.0.0.1 is already in use by another process."
+            ));
+            cx.notify();
+            return;
+        }
 
         let status = Arc::new(Mutex::new(ForwardStatus {
             lines: vec![format!("starting kubectl port-forward in {namespace}")],
             alive: false,
+            ready: false,
         }));
         let config = ForwardConfig {
             context: cluster.info().name.clone(),
@@ -248,8 +297,9 @@ impl Drop for PortForwardView {
     }
 }
 
-/// The component that owns exactly one `kubectl port-forward` process.
-/// Its key is namespaced and versioned, like any other component (§5.3).
+/// The component that owns one forwarded port: a supervisor thread that runs
+/// `kubectl port-forward` and restarts it with bounded exponential backoff when
+/// the tunnel drops. Its key is namespaced and versioned (§5.3).
 fn port_forward_component() -> Component {
     Component::builder("cairn.net/port-forward@1")
         .inject([CLUSTER])
@@ -264,86 +314,36 @@ fn port_forward_component() -> Component {
                 return Err("port-forward: no live cluster client".into());
             }
 
-            let mut command = Command::new("kubectl");
-            if let Some(kubeconfig) = &spec.kubeconfig {
-                command.args(["--kubeconfig", kubeconfig]);
-            }
-            command.args([
-                "--context",
-                &spec.context,
-                "-n",
-                &spec.namespace,
-                "port-forward",
-                &spec.target,
-                &format!("{}:{}", spec.local_port, spec.remote_port),
-                "--address",
-                "127.0.0.1",
-            ]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                // CREATE_NO_WINDOW: a GUI app should not flash a console.
-                command.creation_flags(0x0800_0000);
-            }
-            let mut child = command
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|error| {
-                    format!("cannot run kubectl: {error} (is it installed and on PATH?)")
-                })?;
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let eof = Arc::new(AtomicUsize::new(0));
-
-            let mut threads = Vec::new();
-            threads.extend(reader_thread(
-                stdout,
-                spec.status.clone(),
-                eof.clone(),
-            ));
-            threads.extend(reader_thread(
-                stderr,
-                spec.status.clone(),
-                eof.clone(),
-            ));
-            {
-                let mut status = spec
-                    .status
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                status.alive = true;
-                status.lines.push(format!(
-                    "started: {}/{} 127.0.0.1:{} -> {}",
-                    spec.namespace, spec.target, spec.local_port, spec.remote_port
-                ));
-            }
-
-            let process = Arc::new(Mutex::new(Some(ChildProcess { child, threads })));
-            let cleanup = process.clone();
-            let cleanup_status = spec.status.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+            let supervisor = {
+                let spec = spec.clone();
+                let stop = stop.clone();
+                let child_slot = child_slot.clone();
+                std::thread::spawn(move || supervise_forward(spec, stop, child_slot))
+            };
             // The inverse is held by the runtime: LIFO, idempotent, and executed
-            // even if the fiber is retired because the cluster went away. The
-            // handle is dropped on purpose — disposal is the runtime's job, and
-            // `Disposer` has no `Drop` impl, so discarding it does not revert.
+            // even if the fiber is retired because the cluster went away. It
+            // stops the supervisor (including any backoff sleep) and kills the
+            // current child; the supervisor joins the pipe readers itself.
+            let cleanup_status = spec.status.clone();
             let _ = ctx.effect(move |scope| {
                 scope.on_dispose(move || {
-                    if let Some(mut held) = cleanup
+                    stop.store(true, Ordering::SeqCst);
+                    if let Some(mut child) = child_slot
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .take()
                     {
-                        let _ = held.child.kill();
-                        let _ = held.child.wait();
-                        for thread in held.threads.drain(..) {
-                            let _ = thread.join();
-                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
                     }
+                    let _ = supervisor.join();
                     let mut status = cleanup_status
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     status.alive = false;
+                    status.ready = false;
                     status.lines.push("stopped (fiber retired)".into());
                 });
             });
@@ -352,19 +352,244 @@ fn port_forward_component() -> Component {
         .build()
 }
 
+fn forward_command(spec: &ForwardConfig) -> Command {
+    let mut command = Command::new("kubectl");
+    if let Some(kubeconfig) = &spec.kubeconfig {
+        command.args(["--kubeconfig", kubeconfig]);
+    }
+    command.args([
+        "--context",
+        &spec.context,
+        "-n",
+        &spec.namespace,
+        "port-forward",
+        &spec.target,
+        &format!("{}:{}", spec.local_port, spec.remote_port),
+        "--address",
+        "127.0.0.1",
+        "--pod-running-timeout=30s",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: a GUI app should not flash a console.
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+/// Run and supervise the tunnel until the fiber is retired. The supervisor owns
+/// the child lifecycle while it is running; the fiber inverse can take the
+/// child out of `child_slot` and kill it at any time, which also breaks the
+/// wait loop below.
+fn supervise_forward(
+    spec: ForwardConfig,
+    stop: Arc<AtomicBool>,
+    child_slot: Arc<Mutex<Option<Child>>>,
+) {
+    let mut failures: u32 = 0;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut child = match forward_command(&spec)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                failures += 1;
+                {
+                    let mut status = spec
+                        .status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    status.alive = false;
+                    status.ready = false;
+                    status.lines.push(format!(
+                        "cannot run kubectl: {error} (is it installed and on PATH?)"
+                    ));
+                    if failures >= 5 {
+                        status
+                            .lines
+                            .push("giving up after 5 attempts".into());
+                    }
+                }
+                if failures >= 5 {
+                    break;
+                }
+                if !sleep_unless_stopped(retry_delay(failures), &stop) {
+                    break;
+                }
+                continue;
+            }
+        };
+        if stop.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let ready = Arc::new(AtomicBool::new(false));
+        let eof = Arc::new(AtomicUsize::new(0));
+        {
+            let mut status = spec
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status.alive = true;
+            status.ready = false;
+            status.lines.push(format!(
+                "started: {}/{} 127.0.0.1:{} -> {}",
+                spec.namespace, spec.target, spec.local_port, spec.remote_port
+            ));
+        }
+        *child_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(child);
+        let mut threads = Vec::new();
+        if let Some(thread) = reader_thread(
+            stdout,
+            spec.status.clone(),
+            eof.clone(),
+            ready.clone(),
+        ) {
+            threads.push(thread);
+        }
+        if let Some(thread) = reader_thread(
+            stderr,
+            spec.status.clone(),
+            eof.clone(),
+            ready.clone(),
+        ) {
+            threads.push(thread);
+        }
+
+        // Poll for exit rather than blocking on `wait`: the inverse may take
+        // and kill the child concurrently, and must not deadlock on the lock.
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let exited = {
+                let mut guard = child_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match guard.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(_)) => {
+                            guard.take();
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(_) => {
+                            guard.take();
+                            true
+                        }
+                    },
+                    None => true,
+                }
+            };
+            if exited {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if let Some(mut child) = child_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for thread in threads {
+            let _ = thread.join();
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let was_ready = ready.load(Ordering::SeqCst);
+        if was_ready {
+            failures = 0;
+        } else {
+            failures += 1;
+        }
+        if failures >= 5 {
+            let mut status = spec
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status.alive = false;
+            status.ready = false;
+            status
+                .lines
+                .push("kubectl exited; giving up after 5 attempts".into());
+            break;
+        }
+        let delay = retry_delay(failures);
+        {
+            let mut status = spec
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status.alive = false;
+            status.ready = false;
+            status.lines.push(format!(
+                "kubectl exited; reconnecting in {}s",
+                delay.as_secs()
+            ));
+        }
+        if !sleep_unless_stopped(delay, &stop) {
+            break;
+        }
+    }
+    let mut status = spec
+        .status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    status.alive = false;
+    status.ready = false;
+}
+
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(1u64 << failures.min(4).max(1))
+}
+
+fn sleep_unless_stopped(duration: Duration, stop: &Arc<AtomicBool>) -> bool {
+    let deadline = std::time::Instant::now() + duration;
+    while std::time::Instant::now() < deadline {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    !stop.load(Ordering::SeqCst)
+}
+
 /// One pipe per thread: both streams must be drained or a chatty kubectl can
-/// block on a full pipe. Both threads are joined by the component's inverse.
+/// block on a full pipe. Both threads are joined by the supervisor, and the
+/// effect's inverse joins the supervisor.
 fn reader_thread<R: std::io::Read + Send + 'static>(
     stream: Option<R>,
     status: Arc<Mutex<ForwardStatus>>,
     eof: Arc<AtomicUsize>,
+    ready: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     let stream = stream?;
     Some(std::thread::spawn(move || {
         for line in std::io::BufReader::new(stream).lines().map_while(Result::ok) {
+            let is_forwarding = line.contains("Forwarding from");
             let mut status = status
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if is_forwarding {
+                ready.store(true, Ordering::SeqCst);
+                status.ready = true;
+            }
             status.lines.push(line);
             if status.lines.len() > 40 {
                 status.lines.drain(0..20);
@@ -375,16 +600,21 @@ fn reader_thread<R: std::io::Read + Send + 'static>(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             status.alive = false;
+            status.ready = false;
             status.lines.push("kubectl exited".into());
         }
     }))
 }
 
-fn read_status(status: &Arc<Mutex<ForwardStatus>>) -> (bool, Vec<String>) {
+fn read_status(status: &Arc<Mutex<ForwardStatus>>) -> (bool, bool, Vec<String>) {
     let status = status
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    (status.alive, status.lines.iter().rev().take(3).cloned().collect())
+    (
+        status.alive,
+        status.ready,
+        status.lines.iter().rev().take(3).cloned().collect(),
+    )
 }
 
 impl Render for PortForwardView {
@@ -416,15 +646,23 @@ impl Render for PortForwardView {
             .forwards
             .iter()
             .map(|forward| {
-                let (alive, lines) = read_status(&forward.status);
+                let (alive, ready, lines) = read_status(&forward.status);
                 let state = match forward.fiber.state() {
-                    State::Active => "active",
                     State::Inactive | State::Unloading => "retired",
                     State::Failed(_) => "failed",
                     State::Pending | State::Loading => "starting",
+                    State::Active if ready => "forwarding",
+                    State::Active if alive => "connecting",
+                    State::Active => "retrying",
                 };
                 let id = forward.id;
-                let color = if alive { p.success } else { p.text_muted };
+                let color = if ready {
+                    p.success
+                } else if alive {
+                    p.warning
+                } else {
+                    p.text_muted
+                };
                 let mut row = div()
                     .flex()
                     .flex_col()
@@ -580,7 +818,7 @@ impl Render for PortForwardView {
                             .text_size(px(9.5))
                             .text_color(p.text_faint)
                             .child(
-                                "Runs `kubectl --context <active> -n <ns> port-forward <target> <local>:<remote>` on 127.0.0.1.",
+                                "Runs `kubectl --context <active> -n <ns> port-forward <target> <local>:<remote>` on 127.0.0.1. A dropped tunnel reconnects with backoff; five failed attempts stop it. Use a pod name or pod/, service/, deployment/, replicaset/.",
                             ),
                     )
                     .child(
