@@ -77,6 +77,13 @@ fn container_names(raw: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// Build the overview pane without a window. Session switching runs from
+/// delayed callbacks that have no window at hand, and a session that was never
+/// opened still needs its default landing pane.
+pub fn overview(workbench: WeakEntity<Cairn>, core: CoreContext, cx: &mut App) -> AnyView {
+    cx.new(|cx| overview::OverviewView::new(workbench, core, cx)).into()
+}
+
 /// Build the view entity for a pane. This is the only place that knows how a
 /// [`TabKind`] becomes a widget tree. Constructors must not read the workbench
 /// entity; everything they need at mount time arrives in [`PaneSeed`].
