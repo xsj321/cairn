@@ -860,16 +860,19 @@ impl DetailView {
         let Some((resource, cluster)) = self.resource(cx) else {
             return;
         };
-        if resource.kind != "Pod" {
+        let is_node = resource.kind == "Node";
+        if resource.kind != "Pod" && !is_node {
             return;
         }
-        let Some(namespace) = resource.namespace.clone() else {
+        let namespace = resource.namespace.clone().unwrap_or_default();
+        if !is_node && namespace.is_empty() {
             return;
-        };
+        }
         let Some(prometheus) = cluster.prometheus_client() else {
             return;
         };
         let pod = resource.name.clone();
+        let node_store = is_node.then(|| cluster.store());
         let end = now_secs().max(0) as u64;
         let start = end.saturating_sub(range.seconds());
         let step = range.step_seconds();
@@ -881,6 +884,14 @@ impl DetailView {
                 .background_executor()
                 .spawn(async move {
                     match &slot_for_query {
+                        ChartSlot::Metric(_) if is_node => {
+                            match node_store.as_deref() {
+                                Some(store) => {
+                                    prometheus.node_history(store, &pod, start, end, step)
+                                }
+                                None => Err("node history requires a cluster store".into()),
+                            }
+                        }
                         ChartSlot::Metric(_) => {
                             prometheus.pod_history(&namespace, &pod, start, end, step)
                         }
@@ -4776,7 +4787,11 @@ fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>)
             .y_tick_format(move |value| kind.format(value))
             .tooltip_value(move |_, value| kind.format(value).into())
             .name(kind.label())
-            .tick_margin(4)
+            // Spread a fixed number of labels from first to last sample.
+            // `tick_margin(4)` labels only every fourth point, so fewer than
+            // four points — e.g. live fallback while a range query is in
+            // flight — produced no X-axis time ticks at all.
+            .x_tick_count(5)
             .appear(false);
         // The chart's plot area: 130 px tall, 18 px reserved for the x axis,
         // 10 px padding at the top, and the value-axis gutter on the left.

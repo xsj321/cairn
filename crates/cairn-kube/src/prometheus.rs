@@ -174,6 +174,70 @@ impl PrometheusClient {
         })
     }
 
+    /// Node history uses the same cAdvisor pod series as the live provider:
+    /// query every pod's series and sum the ones currently scheduled on the
+    /// selected node. This keeps the historical lines consistent with the
+    /// "nodes summed from pods" live metric instead of presenting node-exporter
+    /// data Cairn does not query.
+    pub fn node_history(
+        &self,
+        store: &Store,
+        node: &str,
+        start: u64,
+        end: u64,
+        step: u64,
+    ) -> Result<PodHistory, String> {
+        let cpu = self.query_range_series(CPU_QUERY, start, end, step)?;
+        let memory = self.query_range_series(MEMORY_QUERY, start, end, step)?;
+        let rx = self.query_range_series(RX_QUERY, start, end, step)?;
+        let tx = self.query_range_series(TX_QUERY, start, end, step)?;
+        let cpu = sum_node_series(&cpu, store, node);
+        let memory = sum_node_series(&memory, store, node);
+        let rx = sum_node_series(&rx, store, node);
+        let tx = sum_node_series(&tx, store, node);
+        Ok(PodHistory {
+            cpu: cpu
+                .into_iter()
+                .map(|(at, cores)| (at, (cores * 1000.0).round() as i64))
+                .collect(),
+            memory: memory
+                .into_iter()
+                .map(|(at, bytes)| (at, (bytes / (1024.0 * 1024.0)).round() as i64))
+                .collect(),
+            rx: rx.into_iter().map(|(at, bps)| (at, bps.round() as i64)).collect(),
+            tx: tx.into_iter().map(|(at, bps)| (at, bps.round() as i64)).collect(),
+        })
+    }
+
+    fn query_range_series(
+        &self,
+        expression: &str,
+        start: u64,
+        end: u64,
+        step: u64,
+    ) -> Result<Vec<RangeSeries>, String> {
+        let url = format!("{}/api/v1/query_range", self.base);
+        let mut request = self
+            .agent
+            .get(&url)
+            .query("query", expression)
+            .query("start", &start.to_string())
+            .query("end", &end.to_string())
+            .query("step", &step.to_string());
+        if let Some(token) = &self.token {
+            request = request.set("Authorization", &format!("Bearer {token}"));
+        }
+        let response = request
+            .call()
+            .map_err(|error| format!("Prometheus range query failed: {error}"))?;
+        let text = response
+            .into_string()
+            .map_err(|error| format!("Prometheus answered unreadably: {error}"))?;
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("Prometheus answered with invalid JSON: {error}"))?;
+        parse_matrix_series(&body)
+    }
+
     fn query_range(
         &self,
         expression: &str,
@@ -545,24 +609,42 @@ fn memory_container_history_query(namespace: &str, pod: &str, container: &str) -
 }
 
 /// `{"status":"success","data":{"resultType":"matrix","result":[…]}}`
-pub fn parse_matrix(body: &Value) -> Result<Vec<(u64, f64)>, String> {
-    if body.get("status").and_then(|s| s.as_str()) != Some("success") {
-        let message = body
-            .get("error")
-            .and_then(|e| e.as_str())
-            .unwrap_or("range query rejected");
-        return Err(format!("Prometheus: {message}"));
+/// One named series returned by a range query. Node history asks for all pod
+/// series at once and aggregates only the pods on the selected node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeSeries {
+    pub namespace: String,
+    pub pod: String,
+    pub points: Vec<(u64, f64)>,
+}
+
+fn sum_node_series(series: &[RangeSeries], store: &Store, node: &str) -> Vec<(u64, f64)> {
+    let mut totals: BTreeMap<u64, f64> = BTreeMap::new();
+    for item in series {
+        let on_node = store
+            .get_by("Pod", Some(&item.namespace), &item.pod)
+            .and_then(|resource| {
+                resource
+                    .raw
+                    .get("spec")
+                    .and_then(|spec| spec.get("nodeName"))
+                    .and_then(|value| value.as_str())
+                    .map(|value| value == node)
+            })
+            .unwrap_or(false);
+        if !on_node {
+            continue;
+        }
+        for (at, value) in &item.points {
+            *totals.entry(*at).or_insert(0.0) += *value;
+        }
     }
-    let result = body
-        .get("data")
-        .and_then(|data| data.get("result"))
-        .and_then(|result| result.as_array())
-        .ok_or_else(|| "Prometheus: response has no data.result".to_string())?;
-    let Some(series) = result.first() else {
-        return Ok(Vec::new());
-    };
-    let Some(values) = series.get("values").and_then(|values| values.as_array()) else {
-        return Ok(Vec::new());
+    totals.into_iter().collect()
+}
+
+fn matrix_points(item: &Value) -> Vec<(u64, f64)> {
+    let Some(values) = item.get("values").and_then(|values| values.as_array()) else {
+        return Vec::new();
     };
     let mut points = Vec::with_capacity(values.len());
     for entry in values {
@@ -579,7 +661,66 @@ pub fn parse_matrix(body: &Value) -> Result<Vec<(u64, f64)>, String> {
             points.push((at.max(0.0) as u64, value));
         }
     }
-    Ok(points)
+    points
+}
+
+/// Parse every labelled pod series from a range query response.
+pub fn parse_matrix_series(body: &Value) -> Result<Vec<RangeSeries>, String> {
+    if body.get("status").and_then(|s| s.as_str()) != Some("success") {
+        let message = body
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("range query rejected");
+        return Err(format!("Prometheus: {message}"));
+    }
+    let result = body
+        .get("data")
+        .and_then(|data| data.get("result"))
+        .and_then(|result| result.as_array())
+        .ok_or_else(|| "Prometheus: response has no data.result".to_string())?;
+    let mut series = Vec::new();
+    for item in result {
+        let labels = item.get("metric");
+        let namespace = labels
+            .and_then(|metric| metric.get("namespace"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let pod = labels
+            .and_then(|metric| metric.get("pod"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if namespace.is_empty() || pod.is_empty() {
+            continue;
+        }
+        let points = matrix_points(item);
+        if !points.is_empty() {
+            series.push(RangeSeries {
+                namespace: namespace.to_string(),
+                pod: pod.to_string(),
+                points,
+            });
+        }
+    }
+    Ok(series)
+}
+
+pub fn parse_matrix(body: &Value) -> Result<Vec<(u64, f64)>, String> {
+    if body.get("status").and_then(|s| s.as_str()) != Some("success") {
+        let message = body
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("range query rejected");
+        return Err(format!("Prometheus: {message}"));
+    }
+    let result = body
+        .get("data")
+        .and_then(|data| data.get("result"))
+        .and_then(|result| result.as_array())
+        .ok_or_else(|| "Prometheus: response has no data.result".to_string())?;
+    let Some(series) = result.first() else {
+        return Ok(Vec::new());
+    };
+    Ok(matrix_points(series))
 }
 
 /// `{"status":"success","data":{"resultType":"vector","result":[…]}}`
@@ -910,6 +1051,62 @@ mod tests {
         let memory = memory_container_history_query("payments", "checkout-4k2m", "app");
         assert!(memory.contains("container_memory_working_set_bytes"));
         assert!(memory.contains(r#"container="app""#));
+    }
+
+
+    #[test]
+    fn matrix_series_keeps_each_pod_with_its_labels() {
+        let body = json!({
+            "status": "success",
+            "data": {"resultType": "matrix", "result": [
+                {"metric": {"namespace": "payments", "pod": "ledger-0"},
+                 "values": [[1700000000, "1.5"], [1700000030, "2.5"]]},
+                {"metric": {"namespace": "platform", "pod": "gateway-0", "container": "app"},
+                 "values": [[1700000000, "3.0"]]},
+                {"metric": {"namespace": "payments"},
+                 "values": [[1700000000, "9.0"]]}
+            ]}
+        });
+        let series = parse_matrix_series(&body).unwrap();
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].namespace, "payments");
+        assert_eq!(series[0].pod, "ledger-0");
+        assert_eq!(series[0].points, vec![(1700000000, 1.5), (1700000030, 2.5)]);
+        assert_eq!(series[1].pod, "gateway-0");
+    }
+
+    #[test]
+    fn node_series_sums_only_pods_scheduled_on_that_node() {
+        let store = Store::new();
+        for (name, node) in [("ledger-0", "worker-1"), ("api-0", "worker-1"), ("cache-0", "worker-2")] {
+            let raw = json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": name, "namespace": "default", "uid": format!("uid-{name}")},
+                "spec": {"nodeName": node}
+            });
+            store.upsert(crate::object::Resource::parse("Pod", raw).unwrap());
+        }
+        let series = vec![
+            RangeSeries {
+                namespace: "default".into(),
+                pod: "ledger-0".into(),
+                points: vec![(100, 1.0), (130, 2.0)],
+            },
+            RangeSeries {
+                namespace: "default".into(),
+                pod: "api-0".into(),
+                points: vec![(100, 0.5), (130, 1.5)],
+            },
+            RangeSeries {
+                namespace: "default".into(),
+                pod: "cache-0".into(),
+                points: vec![(100, 50.0)],
+            },
+        ];
+        let summed = sum_node_series(&series, &store, "worker-1");
+        assert_eq!(summed, vec![(100, 1.5), (130, 3.5)]);
+        assert!(sum_node_series(&series, &store, "worker-9").is_empty());
     }
 
 }
