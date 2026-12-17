@@ -1964,7 +1964,11 @@ impl Cairn {
         let server = info.map(|i| i.server.clone()).unwrap_or_default();
         let namespace = namespace_label.to_string();
 
+        // The whole header is the drag surface; every interactive child below
+        // occludes it so the OS hit test lands on the control instead of
+        // HTCAPTION. Without that a titlebar button would only drag the window.
         div()
+            .window_control_area(WindowControlArea::Drag)
             .flex()
             .flex_row()
             .items_center()
@@ -1977,7 +1981,6 @@ impl Cairn {
             .border_color(p.border)
             .child(
                 div()
-                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -2010,6 +2013,7 @@ impl Cairn {
                             .child(
                                 div()
                                     .id("cluster-pill")
+                            .occlude()
                             .relative()
                             .flex()
                             .items_center()
@@ -2112,7 +2116,6 @@ impl Cairn {
             )
             .child(
                 div()
-                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -2127,6 +2130,7 @@ impl Cairn {
                     .child(
                         div()
                             .id("namespace-pill")
+                            .occlude()
                             .relative()
                             .flex()
                             .items_center()
@@ -2162,6 +2166,7 @@ impl Cairn {
             .child(
                 div()
                     .id("ai-toggle")
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2212,6 +2217,7 @@ impl Cairn {
                     .child(
                         div()
                             .id("win-min")
+                            .occlude()
                             .window_control_area(WindowControlArea::Min)
                             .flex()
                             .items_center()
@@ -2227,6 +2233,7 @@ impl Cairn {
                     .child(
                         div()
                             .id("win-max")
+                            .occlude()
                             .window_control_area(WindowControlArea::Max)
                             .flex()
                             .items_center()
@@ -2242,6 +2249,7 @@ impl Cairn {
                     .child(
                         div()
                             .id("win-close")
+                            .occlude()
                             .window_control_area(WindowControlArea::Close)
                             .flex()
                             .items_center()

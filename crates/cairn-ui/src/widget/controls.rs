@@ -91,6 +91,9 @@ pub fn icon_button(
     let p_color = color;
     div()
         .id(id.into())
+        // Block hit testing behind the button so a surrounding drag surface
+        // cannot turn a click into a window move.
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
