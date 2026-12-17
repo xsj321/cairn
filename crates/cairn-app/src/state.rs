@@ -28,6 +28,8 @@ use cairn_kube::object::Summary;
 use cairn_kube::{catalog_component, cluster_component};
 use gpui_kit::{AnyView, App};
 
+use crate::port_forward::{self, Forward};
+
 /// What a pane shows.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TabKind {
@@ -280,6 +282,10 @@ pub struct Workspace {
     pub notifications: Vec<Notification>,
     /// Discovered third-party components and their enabled flags.
     pub extensions: ExtensionSet,
+    /// Running port forwards, owned by the session rather than by one pane.
+    /// Their fibers are loaded into this workspace's root context.
+    pub port_forwards: Vec<Forward>,
+    next_forward_id: u64,
 }
 
 #[derive(Clone)]
@@ -335,6 +341,8 @@ impl Workspace {
             namespaces: BTreeSet::new(),
             notifications,
             extensions,
+            port_forwards: Vec::new(),
+            next_forward_id: 1,
         }
     }
 
@@ -447,6 +455,9 @@ impl Workspace {
     /// the cluster entry's `config` changes; its fingerprint change rebuilds
     /// that one fiber and its dependents react, while every extension is kept.
     pub fn set_cluster_source(&mut self, source: ClusterSource) {
+        // A tunnel addresses one cluster; switching away from it must stop the
+        // child instead of leaving a forward to the previous cluster alive.
+        self.stop_port_forwards();
         self.cluster_source = source.clone();
         self.cluster_disabled = false;
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == "cluster") {
@@ -462,6 +473,12 @@ impl Workspace {
     /// Turn the cluster component off and on again — the inspector's demo of
     /// reactive coeffects, and a real administrative control.
     pub fn set_cluster_enabled(&mut self, enabled: bool) {
+        if !enabled {
+            // Disabling the cluster component deactivates its dependents; the
+            // forward fibers would retire through their own inverse anyway, but
+            // dropping the handles keeps the list from showing retired rows.
+            self.stop_port_forwards();
+        }
         self.cluster_disabled = !enabled;
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == "cluster") {
             entry.disabled = !enabled;
@@ -487,6 +504,93 @@ impl Workspace {
         true
     }
 
+    /// Start one local port forward as a component fiber in this workspace.
+    ///
+    /// This is the single entry point for every UI surface: the detail sidebar
+    /// prompt, the Port forwards page and the Network menu all call it, so the
+    /// same validation, the same fiber and the same inverse apply everywhere.
+    pub fn start_port_forward(
+        &mut self,
+        namespace: &str,
+        target: &str,
+        local_port: u16,
+        remote_port: u16,
+        open_after: bool,
+    ) -> Result<u64, String> {
+        let cluster = self
+            .cluster()
+            .ok_or_else(|| "No cluster connection is active.".to_string())?;
+        if cluster.client().is_none() {
+            return Err(
+                "Port forwarding needs a LIVE cluster with kubectl on PATH. The DEMO cluster has no real pod to forward to."
+                    .into(),
+            );
+        }
+        let namespace = namespace.trim();
+        let target = target.trim();
+        if namespace.is_empty() || target.is_empty() {
+            return Err("Fill in the namespace and the target name.".into());
+        }
+        if !port_forward::validate_target(target) {
+            return Err(
+                "Target must be a pod name or TYPE/NAME (pod, service, deployment or replicaset)."
+                    .into(),
+            );
+        }
+        if local_port == 0 || remote_port == 0 {
+            return Err("Ports must be numbers between 1 and 65535.".into());
+        }
+        if self.port_forwards.iter().any(|f| f.local_port == local_port) {
+            return Err(format!("Local port {local_port} is already forwarded."));
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", local_port)).is_err() {
+            return Err(format!(
+                "Local port {local_port} on 127.0.0.1 is already in use by another process."
+            ));
+        }
+        let info = cluster.info();
+        let (fiber, status) = port_forward::start_component(
+            &self.ctx,
+            &info.name,
+            info.kubeconfig.as_deref(),
+            namespace,
+            target,
+            local_port,
+            remote_port,
+        )?;
+        let id = self.next_forward_id;
+        self.next_forward_id += 1;
+        self.port_forwards.push(port_forward::build_forward(
+            id,
+            namespace.to_string(),
+            target.to_string(),
+            local_port,
+            remote_port,
+            open_after,
+            fiber,
+            status,
+        ));
+        Ok(id)
+    }
+
+    /// Stop one forward without blocking the UI thread on the child process.
+    pub fn stop_port_forward(&mut self, id: u64) -> bool {
+        if let Some(index) = self.port_forwards.iter().position(|f| f.id == id) {
+            let forward = self.port_forwards.remove(index);
+            port_forward::retire_on_worker(forward);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Retire every forward in the background.
+    pub fn stop_port_forwards(&mut self) {
+        for forward in self.port_forwards.drain(..) {
+            port_forward::retire_on_worker(forward);
+        }
+    }
+
     pub fn notify(&mut self, title: impl Into<String>, body: impl Into<String>, level: u8) {
         self.notifications.push(Notification {
             title: title.into(),
@@ -501,6 +605,11 @@ impl Workspace {
     /// only then is the root context disposed. Nothing is left watching or
     /// polling a cluster nobody is looking at.
     pub fn shutdown(&mut self) {
+        // Session teardown must not leave a kubectl child running, so the
+        // forwards are retired to completion before the root context goes.
+        for forward in self.port_forwards.drain(..) {
+            port_forward::retire_now(forward);
+        }
         for tab in self.tabs.drain(..) {
             if let Some(fiber) = tab.fiber {
                 fiber.retire();
