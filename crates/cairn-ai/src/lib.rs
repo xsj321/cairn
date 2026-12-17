@@ -731,7 +731,9 @@ fn fenced_blocks(text: &str) -> Vec<(String, String)> {
 }
 
 /// Redact the payload of a Secret before it leaves the process in a prompt.
-/// Metadata (name, namespace, keys) stays, values never do.
+/// Metadata (name, namespace, keys) stays, values never do. The annotation
+/// `kubectl.kubernetes.io/last-applied-configuration` stores an older full
+/// manifest — including base64 `data` — so its value is redacted too.
 pub fn redact_secret(kind: &str, value: &mut Value) {
     if kind != "Secret" {
         return;
@@ -741,6 +743,18 @@ pub fn redact_secret(kind: &str, value: &mut Value) {
             for item in map.values_mut() {
                 *item = json!("<redacted>");
             }
+        }
+    }
+    if let Some(annotations) = value
+        .get_mut("metadata")
+        .and_then(|metadata| metadata.get_mut("annotations"))
+        .and_then(Value::as_object_mut)
+    {
+        if annotations.contains_key("kubectl.kubernetes.io/last-applied-configuration") {
+            annotations.insert(
+                "kubectl.kubernetes.io/last-applied-configuration".into(),
+                json!("<redacted>"),
+            );
         }
     }
 }
@@ -1522,16 +1536,31 @@ mod tests {
     }
 
     #[test]
-    fn redacts_secret_values_only() {
+    fn redacts_secret_values_and_last_applied_configuration() {
         let mut secret = json!({
-            "metadata": {"name": "db"},
+            "metadata": {
+                "name": "db",
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration":
+                        "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\"password\":\"c2VjcmV0\"}}",
+                    "team": "payments"
+                }
+            },
             "data": {"password": "c2VjcmV0"},
             "stringData": {"token": "plain"}
         });
         redact_secret("Secret", &mut secret);
         assert_eq!(secret["data"]["password"], "<redacted>");
         assert_eq!(secret["stringData"]["token"], "<redacted>");
+        assert_eq!(
+            secret["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"],
+            "<redacted>"
+        );
+        assert_eq!(secret["metadata"]["annotations"]["team"], "payments");
         assert_eq!(secret["metadata"]["name"], "db");
+        let serialized = serde_json::to_string(&secret).unwrap();
+        assert!(!serialized.contains("c2VjcmV0"));
+        assert!(!serialized.contains("plain"));
 
         let mut pod = json!({"data": {"keep": "yes"}});
         redact_secret("Pod", &mut pod);
