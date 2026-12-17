@@ -30,6 +30,7 @@ mod script;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use cairn_core::{Component, Key};
@@ -208,7 +209,9 @@ pub fn ai_component() -> Component {
     // Extensions inspector can find the fiber without knowing it is built in.
     Component::builder("ext:cairn.ai.assistant")
         .apply(|ctx, _config| {
-            let handle = AiHandle::new();
+            // Lazy: creating a workspace/component must not probe Python or
+            // start DSH until the assistant is actually used.
+            let handle = AiHandle::lazy();
             let key = handle_key();
             let _ = ctx.set(key, handle.clone());
             // Registered after `set`, so LIFO runs shutdown first and only then
@@ -818,6 +821,10 @@ struct Inner {
     /// mistaken for events of the new one — otherwise a reconfigure appends
     /// "DSH bridge closed" to a session that is already starting again.
     bridge_generation: AtomicU64,
+    /// Set once the Python runtime probe and optional DSH startup have run.
+    /// Lazy handles stay uninitialized until first use so creating a workspace
+    /// does not spawn Python or a sidecar for an assistant nobody opened.
+    initialized: AtomicBool,
 }
 
 /// The handle stored in `Context`. Clones share one DSH subprocess, exactly as
@@ -827,45 +834,77 @@ pub struct AiHandle(Arc<Inner>);
 
 impl AiHandle {
     pub fn new() -> AiHandle {
+        let handle = AiHandle::lazy();
+        handle.ensure_started();
+        handle
+    }
+
+    /// Build a handle without probing Python or starting DSH. The first call to
+    /// `state`, `config`, `ask`, `configure` or `clear_key` runs the probe and
+    /// starts the bridge. The AI component uses this so every workspace (and
+    /// every parked session) does not pay Python/DSH startup before the dock is
+    /// actually opened.
+    pub fn lazy() -> AiHandle {
         let config = AiConfig::from_env();
-        let runtime = runtime::find_ready();
         let key_present = config.key_present();
         let mut state = AiState::default();
         state.model = config.model.clone();
         state.provider = config.provider.clone();
         state.base_url = config.base_url.clone();
         state.key_present = key_present;
-        state.runtime_ready = runtime.is_some();
-        state.runtime = runtime.as_ref().map(|runtime| runtime.label.clone());
-        state.phase = if runtime.is_some() {
-            if key_present {
-                Phase::Starting
-            } else {
-                Phase::NeedsKey
-            }
-        } else {
-            // The runtime is part of the distribution. If it is absent, this
-            // is a broken build, not something the component can fix online.
-            Phase::NeedsRuntime
-        };
-        let handle = AiHandle(Arc::new(Inner {
+        state.phase = Phase::Starting;
+        AiHandle(Arc::new(Inner {
             config: Mutex::new(config),
             state: Mutex::new(state),
             bridge: Mutex::new(None),
-            runtime: Mutex::new(runtime),
+            runtime: Mutex::new(None),
             streaming: Mutex::new(None),
             revision: AtomicU64::new(0),
             next_message: AtomicU64::new(1),
             stopped: AtomicU64::new(0),
             bridge_generation: AtomicU64::new(0),
-        }));
-        if handle.0.runtime.lock().is_some() && key_present {
-            handle.start_bridge();
+            initialized: AtomicBool::new(false),
+        }))
+    }
+
+    fn ensure_started(&self) {
+        if self.0.initialized.swap(true, Ordering::SeqCst) {
+            return;
         }
-        handle
+        let config = self.0.config.lock().clone();
+        let runtime = runtime::find_ready();
+        let key_present = config.key_present();
+        {
+            let mut state = self.0.state.lock();
+            state.model = config.model.clone();
+            state.provider = config.provider.clone();
+            state.base_url = config.base_url.clone();
+            state.key_present = key_present;
+            state.runtime_ready = runtime.is_some();
+            state.runtime = runtime.as_ref().map(|runtime| runtime.label.clone());
+            state.phase = if runtime.is_some() {
+                if key_present {
+                    Phase::Starting
+                } else {
+                    Phase::NeedsKey
+                }
+            } else {
+                // The runtime is part of the distribution. If it is absent,
+                // this is a broken build, not something the component can fix
+                // online.
+                Phase::NeedsRuntime
+            };
+        }
+        let start_bridge = runtime.is_some() && key_present;
+        *self.0.runtime.lock() = runtime;
+        self.bump();
+        if start_bridge {
+            self.start_bridge();
+        }
     }
 
     pub fn state(&self) -> AiState {
+        self.ensure_started();
         self.0.state.lock().clone()
     }
 
@@ -874,6 +913,7 @@ impl AiHandle {
     }
 
     pub fn config(&self) -> ConfigView {
+        self.ensure_started();
         let config = self.0.config.lock();
         ConfigView {
             protocol: config.protocol,
@@ -902,6 +942,7 @@ impl AiHandle {
         if self.0.stopped.load(Ordering::SeqCst) != 0 {
             return Err("the AI component is unloaded".into());
         }
+        self.ensure_started();
         if let Some(key) = api_key {
             credentials::save(&key)?;
         }
@@ -978,6 +1019,7 @@ impl AiHandle {
     /// Delete the stored credential. An environment-provided key remains
     /// available by design (the process owner chose it explicitly).
     pub fn clear_key(&self) -> Result<(), String> {
+        self.ensure_started();
         if !credentials::has_stored() && credentials::has_environment() {
             return Err(
                 "The active key comes from DEEPSEEK_API_KEY; unset that environment variable instead."
@@ -1009,6 +1051,7 @@ impl AiHandle {
         if self.0.stopped.load(Ordering::SeqCst) != 0 {
             return Err("the AI component is unloaded".into());
         }
+        self.ensure_started();
         let phase = self.0.state.lock().phase.clone();
         if phase != Phase::Ready {
             return Err(match phase {
@@ -1563,6 +1606,14 @@ mod tests {
             let text = format!("```cairn-action\n{bad}\n```");
             assert!(ActionProposal::parse(&text).is_none());
         }
+    }
+
+    #[test]
+    fn a_lazy_handle_does_not_probe_python_until_first_use() {
+        let handle = AiHandle::lazy();
+        assert!(!handle.0.initialized.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(handle.0.runtime.lock().is_none());
+        assert!(handle.0.bridge.lock().is_none());
     }
 
     #[test]

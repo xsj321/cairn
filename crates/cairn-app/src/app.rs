@@ -231,12 +231,15 @@ enum MenuAction {
 }
 
 /// One cluster session. Exactly one slot — the active one — has `workspace:
-/// None`, because its workspace is mounted in `Cairn::workspace`. Everything
-/// else is parked but alive: its context, fibers, watches and tabs keep their
-/// state, which is what makes switching instant and lossless.
+/// None`, because its workspace is mounted in `Cairn::workspace`. Visited
+/// sessions keep their parked workspace alive (fibers, watches, tabs) so
+/// switching back is instant and lossless. Other kubeconfig contexts appear as
+/// lazy sessions with no workspace yet; their cluster worker, fibers and AI
+/// handle are created only when the operator first switches to them.
 struct SessionSlot {
     title: String,
     workspace: Option<Workspace>,
+    lazy: Option<cairn_kube::ClusterSource>,
     detail: Option<Entity<views::detail::DetailView>>,
     ai_view: Option<Entity<views::assistant::AssistantView>>,
     ai_open: bool,
@@ -348,7 +351,7 @@ impl Cairn {
         // cannot be reached still show up and report their own status; the
         // connection thread gives up after five retries. The simulator is an
         // isolated mode, so it never opens real clusters in the background.
-        let eager_sessions: Vec<SessionSlot> = if matches!(
+        let lazy_sessions: Vec<SessionSlot> = if matches!(
             source,
             cairn_kube::ClusterSource::Kubeconfig { .. }
         ) {
@@ -357,7 +360,8 @@ impl Cairn {
                 .filter(|context| context.name != session_title)
                 .map(|context| SessionSlot {
                     title: context.name.clone(),
-                    workspace: Some(Workspace::new(cairn_kube::ClusterSource::from_context(context))),
+                    workspace: None,
+                    lazy: Some(cairn_kube::ClusterSource::from_context(context)),
                     detail: None,
                     ai_view: None,
                     ai_open: false,
@@ -372,6 +376,7 @@ impl Cairn {
         let mut sessions = vec![SessionSlot {
             title: session_title.clone(),
             workspace: None,
+            lazy: None,
             detail: None,
             ai_view: None,
             ai_open: false,
@@ -379,7 +384,7 @@ impl Cairn {
             last_version: 0,
             last_status: 0,
         }];
-        sessions.extend(eager_sessions);
+        sessions.extend(lazy_sessions);
         let workspace = Workspace::new(source);
         let palette_input = cx.new(|cx| TextBox::new("Type a command, resource or object…", cx));
         let menu_query = cx.new(|cx| TextBox::new("Search clusters or namespaces…", cx));
@@ -815,8 +820,15 @@ impl Cairn {
         if index == self.active_session || index >= self.sessions.len() {
             return;
         }
-        let Some(incoming) = self.sessions[index].workspace.take() else {
-            return;
+        let incoming = match self.sessions[index].workspace.take() {
+            Some(workspace) => workspace,
+            None => match self.sessions[index].lazy.take() {
+                Some(source) => {
+                    crate::startup::note(format!("mount session {}", source.label()));
+                    Workspace::new(source)
+                }
+                None => return,
+            },
         };
         let outgoing = std::mem::replace(&mut self.workspace, incoming);
 
@@ -824,6 +836,7 @@ impl Cairn {
         let old_detail = self.detail.take();
         let old_ai = self.ai_view.take();
         self.sessions[old].workspace = Some(outgoing);
+        self.sessions[old].lazy = None;
         self.sessions[old].last_version = self.last_version;
         self.sessions[old].last_status = self.last_status;
         self.sessions[old].detail = old_detail;
@@ -837,6 +850,7 @@ impl Cairn {
         self.ai_view = self.sessions[index].ai_view.take();
         self.ai_open = self.sessions[index].ai_open;
         self.section = self.sessions[index].section;
+        self.sessions[index].lazy = None;
         self.active_session = index;
         self.menu = Menu::None;
         cx.notify();
@@ -864,10 +878,10 @@ impl Cairn {
         cx: &mut Context<Self>,
     ) {
         let title = self.unique_session_title(&source.label(), false);
-        let workspace = Workspace::new(source);
         self.sessions.push(SessionSlot {
             title,
-            workspace: Some(workspace),
+            workspace: None,
+            lazy: Some(source),
             detail: None,
             ai_view: None,
             ai_open: false,
@@ -2552,7 +2566,9 @@ impl Cairn {
                 if let Some(index) = self
                     .sessions
                     .iter()
-                    .position(|slot| slot.title == name && slot.workspace.is_some())
+                    .position(|slot| {
+                        slot.title == name && (slot.workspace.is_some() || slot.lazy.is_some())
+                    })
                 {
                     self.switch_session(index, cx);
                     return;
