@@ -295,6 +295,50 @@ A final number is a claim that this is the version people should run, and it is 
 the person who verified it, not by the person who wrote the patch. Feature releases are
 exempt: their scope is the release itself, not a single fix awaiting confirmation.
 
+## 6.5 Contribution workflow (multi-contributor, in force since 2026-12-17)
+
+The repository is a shared GitHub project. Every change, including documentation, CI and
+AI-authored changes, ships through the same workflow. Do not commit or push directly to
+`main`.
+
+1. **Track the work in an issue.** Search existing issues first. Claim the issue (assign
+   yourself or comment) before starting; if none exists, open one describing the problem or
+   feature. Do not bundle unrelated changes in one issue or PR.
+2. **Security vulnerabilities stay private.** Report and track them in a GitHub draft
+   security advisory / private vulnerability report, not a public issue. Put no exploit steps,
+   credentials, Secret values or reproduction against a real cluster in public text. Fix on a
+   branch/PR that omits sensitive detail, and publish an advisory after the fix ships when
+   appropriate.
+3. **Branch from latest `origin/main`.** Use a short-lived branch named
+   `fix/<issue>-<slug>`, `feat/<slug>`, `docs/<slug>`, or `ci/<slug>`. Never force-push a
+   shared branch and never rewrite protected history. Preserve other contributors' work.
+4. **Keep commits reviewable.** Follow §0 for English Conventional Commits. The subject is
+   imperative and at most 72 characters; the body explains why and records trade-offs, issue
+   links and verification. Add regression tests with every bug fix. If behaviour or promises
+   change, update the affected docs in the same PR so they do not drift.
+5. **Verify before opening the PR.** Run
+   `cargo test --workspace --exclude cairn-ext-sample` (and the ext sample when it is
+   touched). UI changes need a real window smoke check. Never weaken an axiom or a test to
+   make a branch green; report unverified areas honestly, especially §6.1 emissions.
+6. **Open a focused PR.** Link the issue with `Closes #N` (or reference the advisory). The
+   description states the root cause, the chosen implementation and alternatives rejected,
+   tests/smoke evidence, and any DEMO/LIVE or irreversible-action impact. Request review from
+   a maintainer other than yourself. One logical change per PR; split follow-ups instead of
+   hiding them in a large diff.
+7. **Wait for review and CI.** Required checks must pass and at least one other maintainer
+   must approve. Address review comments in new commits on the branch; do not self-approve or
+   bypass branch protection. Merge only after approval (squash or merge per repository
+   setting) and delete the branch.
+8. **Releases are separate.** A merged PR does not publish a release. Tags and GitHub
+   releases follow §6 and `docs/RELEASING.md` from a clean `main` after tests pass.
+
+Maintainers keep `main` protected: pull request required, at least one approval, required
+status checks, and no force pushes or direct pushes. AI agents follow this workflow exactly
+like human contributors and report any step that could not be completed (for example, no
+second reviewer was available) rather than silently bypassing it.
+
+---
+
 ## 7. Where the authoritative material lives
 
 | content | path |

@@ -30,6 +30,7 @@ mod script;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use cairn_core::{Component, Key};
@@ -208,7 +209,9 @@ pub fn ai_component() -> Component {
     // Extensions inspector can find the fiber without knowing it is built in.
     Component::builder("ext:cairn.ai.assistant")
         .apply(|ctx, _config| {
-            let handle = AiHandle::new();
+            // Lazy: creating a workspace/component must not probe Python or
+            // start DSH until the assistant is actually used.
+            let handle = AiHandle::lazy();
             let key = handle_key();
             let _ = ctx.set(key, handle.clone());
             // Registered after `set`, so LIFO runs shutdown first and only then
@@ -587,6 +590,17 @@ impl AiConfig {
     }
 }
 
+/// Host-captured identity of the cluster state a proposal was created against.
+/// The model output cannot set it: `ActionProposal::binding` is skipped by serde
+/// and filled by the host when the proposal first becomes visible.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionBinding {
+    pub cluster: String,
+    pub uid: String,
+    #[serde(default)]
+    pub resource_version: Option<String>,
+}
+
 /// A mutation the assistant proposes. The component never executes it: the
 /// host validates the target against the store and asks the operator first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -600,6 +614,10 @@ pub struct ActionProposal {
     pub replicas: Option<i32>,
     #[serde(default)]
     pub reason: String,
+    /// Filled by the host when the proposal first becomes visible; never read
+    /// from model JSON, so the model cannot choose its own target identity.
+    #[serde(skip)]
+    pub binding: Option<ActionBinding>,
 }
 
 impl ActionProposal {
@@ -731,7 +749,9 @@ fn fenced_blocks(text: &str) -> Vec<(String, String)> {
 }
 
 /// Redact the payload of a Secret before it leaves the process in a prompt.
-/// Metadata (name, namespace, keys) stays, values never do.
+/// Metadata (name, namespace, keys) stays, values never do. The annotation
+/// `kubectl.kubernetes.io/last-applied-configuration` stores an older full
+/// manifest — including base64 `data` — so its value is redacted too.
 pub fn redact_secret(kind: &str, value: &mut Value) {
     if kind != "Secret" {
         return;
@@ -741,6 +761,18 @@ pub fn redact_secret(kind: &str, value: &mut Value) {
             for item in map.values_mut() {
                 *item = json!("<redacted>");
             }
+        }
+    }
+    if let Some(annotations) = value
+        .get_mut("metadata")
+        .and_then(|metadata| metadata.get_mut("annotations"))
+        .and_then(Value::as_object_mut)
+    {
+        if annotations.contains_key("kubectl.kubernetes.io/last-applied-configuration") {
+            annotations.insert(
+                "kubectl.kubernetes.io/last-applied-configuration".into(),
+                json!("<redacted>"),
+            );
         }
     }
 }
@@ -789,6 +821,10 @@ struct Inner {
     /// mistaken for events of the new one — otherwise a reconfigure appends
     /// "DSH bridge closed" to a session that is already starting again.
     bridge_generation: AtomicU64,
+    /// Set once the Python runtime probe and optional DSH startup have run.
+    /// Lazy handles stay uninitialized until first use so creating a workspace
+    /// does not spawn Python or a sidecar for an assistant nobody opened.
+    initialized: AtomicBool,
 }
 
 /// The handle stored in `Context`. Clones share one DSH subprocess, exactly as
@@ -798,45 +834,77 @@ pub struct AiHandle(Arc<Inner>);
 
 impl AiHandle {
     pub fn new() -> AiHandle {
+        let handle = AiHandle::lazy();
+        handle.ensure_started();
+        handle
+    }
+
+    /// Build a handle without probing Python or starting DSH. The first call to
+    /// `state`, `config`, `ask`, `configure` or `clear_key` runs the probe and
+    /// starts the bridge. The AI component uses this so every workspace (and
+    /// every parked session) does not pay Python/DSH startup before the dock is
+    /// actually opened.
+    pub fn lazy() -> AiHandle {
         let config = AiConfig::from_env();
-        let runtime = runtime::find_ready();
         let key_present = config.key_present();
         let mut state = AiState::default();
         state.model = config.model.clone();
         state.provider = config.provider.clone();
         state.base_url = config.base_url.clone();
         state.key_present = key_present;
-        state.runtime_ready = runtime.is_some();
-        state.runtime = runtime.as_ref().map(|runtime| runtime.label.clone());
-        state.phase = if runtime.is_some() {
-            if key_present {
-                Phase::Starting
-            } else {
-                Phase::NeedsKey
-            }
-        } else {
-            // The runtime is part of the distribution. If it is absent, this
-            // is a broken build, not something the component can fix online.
-            Phase::NeedsRuntime
-        };
-        let handle = AiHandle(Arc::new(Inner {
+        state.phase = Phase::Starting;
+        AiHandle(Arc::new(Inner {
             config: Mutex::new(config),
             state: Mutex::new(state),
             bridge: Mutex::new(None),
-            runtime: Mutex::new(runtime),
+            runtime: Mutex::new(None),
             streaming: Mutex::new(None),
             revision: AtomicU64::new(0),
             next_message: AtomicU64::new(1),
             stopped: AtomicU64::new(0),
             bridge_generation: AtomicU64::new(0),
-        }));
-        if handle.0.runtime.lock().is_some() && key_present {
-            handle.start_bridge();
+            initialized: AtomicBool::new(false),
+        }))
+    }
+
+    fn ensure_started(&self) {
+        if self.0.initialized.swap(true, Ordering::SeqCst) {
+            return;
         }
-        handle
+        let config = self.0.config.lock().clone();
+        let runtime = runtime::find_ready();
+        let key_present = config.key_present();
+        {
+            let mut state = self.0.state.lock();
+            state.model = config.model.clone();
+            state.provider = config.provider.clone();
+            state.base_url = config.base_url.clone();
+            state.key_present = key_present;
+            state.runtime_ready = runtime.is_some();
+            state.runtime = runtime.as_ref().map(|runtime| runtime.label.clone());
+            state.phase = if runtime.is_some() {
+                if key_present {
+                    Phase::Starting
+                } else {
+                    Phase::NeedsKey
+                }
+            } else {
+                // The runtime is part of the distribution. If it is absent,
+                // this is a broken build, not something the component can fix
+                // online.
+                Phase::NeedsRuntime
+            };
+        }
+        let start_bridge = runtime.is_some() && key_present;
+        *self.0.runtime.lock() = runtime;
+        self.bump();
+        if start_bridge {
+            self.start_bridge();
+        }
     }
 
     pub fn state(&self) -> AiState {
+        self.ensure_started();
         self.0.state.lock().clone()
     }
 
@@ -845,6 +913,7 @@ impl AiHandle {
     }
 
     pub fn config(&self) -> ConfigView {
+        self.ensure_started();
         let config = self.0.config.lock();
         ConfigView {
             protocol: config.protocol,
@@ -873,6 +942,7 @@ impl AiHandle {
         if self.0.stopped.load(Ordering::SeqCst) != 0 {
             return Err("the AI component is unloaded".into());
         }
+        self.ensure_started();
         if let Some(key) = api_key {
             credentials::save(&key)?;
         }
@@ -949,6 +1019,7 @@ impl AiHandle {
     /// Delete the stored credential. An environment-provided key remains
     /// available by design (the process owner chose it explicitly).
     pub fn clear_key(&self) -> Result<(), String> {
+        self.ensure_started();
         if !credentials::has_stored() && credentials::has_environment() {
             return Err(
                 "The active key comes from DEEPSEEK_API_KEY; unset that environment variable instead."
@@ -980,6 +1051,7 @@ impl AiHandle {
         if self.0.stopped.load(Ordering::SeqCst) != 0 {
             return Err("the AI component is unloaded".into());
         }
+        self.ensure_started();
         let phase = self.0.state.lock().phase.clone();
         if phase != Phase::Ready {
             return Err(match phase {
@@ -1088,6 +1160,26 @@ impl AiHandle {
         }
         self.bump();
         Ok(())
+    }
+
+    /// Attach the host-captured cluster/UID/resourceVersion binding the first
+    /// time a proposal is observed. An already-bound proposal is never rebound,
+    /// so switching clusters cannot redirect an existing confirmation card.
+    pub fn bind_action(&self, message_id: u64, binding: ActionBinding) -> bool {
+        let mut state = self.0.state.lock();
+        let Some(message) = state.messages.iter_mut().find(|m| m.id == message_id) else {
+            return false;
+        };
+        let Some(action) = message.action.as_mut() else {
+            return false;
+        };
+        if action.binding.is_some() {
+            return false;
+        }
+        action.binding = Some(binding);
+        drop(state);
+        self.bump();
+        true
     }
 
     pub fn mark_applied(&self, message_id: u64) {
@@ -1517,21 +1609,51 @@ mod tests {
     }
 
     #[test]
+    fn a_lazy_handle_does_not_probe_python_until_first_use() {
+        let handle = AiHandle::lazy();
+        assert!(!handle.0.initialized.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(handle.0.runtime.lock().is_none());
+        assert!(handle.0.bridge.lock().is_none());
+    }
+
+    #[test]
+    fn model_output_cannot_forge_the_host_binding() {
+        let text = "```cairn-action\n{\"action\":\"delete\",\"resource\":\"Pod\",\"namespace\":\"payments\",\"name\":\"api-7\",\"binding\":{\"cluster\":\"forged\",\"uid\":\"forged\",\"resource_version\":\"1\"}}\n```";
+        let action = ActionProposal::parse(text).expect("action");
+        assert!(action.binding.is_none());
+    }
+
+    #[test]
     fn prose_alone_never_yields_an_action() {
         assert!(ActionProposal::parse("delete the pod").is_none());
     }
 
     #[test]
-    fn redacts_secret_values_only() {
+    fn redacts_secret_values_and_last_applied_configuration() {
         let mut secret = json!({
-            "metadata": {"name": "db"},
+            "metadata": {
+                "name": "db",
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration":
+                        "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\"password\":\"c2VjcmV0\"}}",
+                    "team": "payments"
+                }
+            },
             "data": {"password": "c2VjcmV0"},
             "stringData": {"token": "plain"}
         });
         redact_secret("Secret", &mut secret);
         assert_eq!(secret["data"]["password"], "<redacted>");
         assert_eq!(secret["stringData"]["token"], "<redacted>");
+        assert_eq!(
+            secret["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"],
+            "<redacted>"
+        );
+        assert_eq!(secret["metadata"]["annotations"]["team"], "payments");
         assert_eq!(secret["metadata"]["name"], "db");
+        let serialized = serde_json::to_string(&secret).unwrap();
+        assert!(!serialized.contains("c2VjcmV0"));
+        assert!(!serialized.contains("plain"));
 
         let mut pod = json!({"data": {"keep": "yes"}});
         redact_secret("Pod", &mut pod);

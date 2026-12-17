@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use cairn_ai::{
-    ActionProposal, AiHandle, Message, Phase, Protocol, QuestionAnswer, Role, UserQuestion,
-    redact_secret,
+    ActionBinding, ActionProposal, AiHandle, Message, Phase, Protocol, QuestionAnswer, Role,
+    UserQuestion, redact_secret,
 };
 use cairn_core::Context as CoreContext;
 use cairn_kube::object::jstr;
@@ -54,6 +54,10 @@ pub struct AssistantView {
     poll: Option<gpui_kit::Task<()>>,
     pending: Option<String>,
     local_notice: Option<String>,
+    /// Cluster identity attached to the most recent prompt. A proposal that
+    /// arrives after a cluster switch is bound to the old identity with an
+    /// empty UID, so it can never execute against the new cluster.
+    action_cluster: Option<String>,
     context_label: String,
     mentions: Vec<Mention>,
     mention_open: bool,
@@ -191,6 +195,7 @@ impl AssistantView {
             poll: None,
             pending: std::env::var("CAIRN_AI_PROMPT").ok(),
             local_notice: None,
+            action_cluster: None,
             context_label: "cluster overview".into(),
             mentions: Vec::new(),
             mention_open: false,
@@ -324,6 +329,11 @@ impl AssistantView {
                 .join("  ");
             format!("{tags}\n\n{prompt}")
         };
+        self.action_cluster = self
+            .workbench
+            .upgrade()
+            .and_then(|workbench| workbench.read(cx).cluster())
+            .map(|cluster| cluster.info().identity());
         match handle.ask(&display, &context) {
             Ok(()) => {
                 self.local_notice = None;
@@ -1093,7 +1103,77 @@ impl Render for AssistantView {
                 )
                 .into_any_element();
         };
-        let state = handle.state();
+        let mut state = handle.state();
+        // Bind each newly observed proposal to the cluster state that existed
+        // when it was requested. The host captures UID and resourceVersion;
+        // model JSON cannot supply them (ActionProposal.binding is skipped by
+        // serde). A cluster switch before this render leaves an empty UID so
+        // the stale card is refused instead of hitting a same-named object.
+        if let Some(workbench) = self.workbench.upgrade() {
+            let workbench = workbench.read(cx);
+            for message in state.messages.iter_mut() {
+                if message.applied {
+                    continue;
+                }
+                let Some(action) = message.action.as_mut() else {
+                    continue;
+                };
+                if action.binding.is_some() {
+                    continue;
+                }
+                let binding = match workbench.cluster() {
+                    Some(cluster) => {
+                        let info = cluster.info();
+                        let identity = info.identity();
+                        if self
+                            .action_cluster
+                            .as_deref()
+                            .is_some_and(|expected| expected != identity)
+                        {
+                            ActionBinding {
+                                cluster: self.action_cluster.clone().unwrap_or_default(),
+                                uid: String::new(),
+                                resource_version: None,
+                            }
+                        } else {
+                            let resource = cluster.store().get_by(
+                                &action.resource,
+                                action.namespace.as_deref(),
+                                &action.name,
+                            );
+                            let uid = resource
+                                .as_ref()
+                                .map(|resource| resource.uid.clone())
+                                .unwrap_or_default();
+                            let resource_version = resource.as_ref().and_then(|resource| {
+                                resource
+                                    .raw
+                                    .get("metadata")
+                                    .and_then(|metadata| metadata.get("resourceVersion"))
+                                    .and_then(|version| version.as_str())
+                                    .map(str::to_string)
+                            });
+                            ActionBinding {
+                                cluster: identity,
+                                uid,
+                                resource_version,
+                            }
+                        }
+                    }
+                    None => ActionBinding {
+                        cluster: self
+                            .action_cluster
+                            .clone()
+                            .unwrap_or_else(|| "none".into()),
+                        uid: String::new(),
+                        resource_version: None,
+                    },
+                };
+                if handle.bind_action(message.id, binding.clone()) {
+                    action.binding = Some(binding);
+                }
+            }
+        }
         // A new question batch owns fresh selections and inputs. Creating the
         // fields here (rather than in the bridge thread) keeps every GPUI
         // entity on the UI thread.

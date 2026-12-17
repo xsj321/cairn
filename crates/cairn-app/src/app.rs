@@ -231,12 +231,15 @@ enum MenuAction {
 }
 
 /// One cluster session. Exactly one slot — the active one — has `workspace:
-/// None`, because its workspace is mounted in `Cairn::workspace`. Everything
-/// else is parked but alive: its context, fibers, watches and tabs keep their
-/// state, which is what makes switching instant and lossless.
+/// None`, because its workspace is mounted in `Cairn::workspace`. Visited
+/// sessions keep their parked workspace alive (fibers, watches, tabs) so
+/// switching back is instant and lossless. Other kubeconfig contexts appear as
+/// lazy sessions with no workspace yet; their cluster worker, fibers and AI
+/// handle are created only when the operator first switches to them.
 struct SessionSlot {
     title: String,
     workspace: Option<Workspace>,
+    lazy: Option<cairn_kube::ClusterSource>,
     detail: Option<Entity<views::detail::DetailView>>,
     ai_view: Option<Entity<views::assistant::AssistantView>>,
     ai_open: bool,
@@ -348,7 +351,7 @@ impl Cairn {
         // cannot be reached still show up and report their own status; the
         // connection thread gives up after five retries. The simulator is an
         // isolated mode, so it never opens real clusters in the background.
-        let eager_sessions: Vec<SessionSlot> = if matches!(
+        let lazy_sessions: Vec<SessionSlot> = if matches!(
             source,
             cairn_kube::ClusterSource::Kubeconfig { .. }
         ) {
@@ -357,7 +360,8 @@ impl Cairn {
                 .filter(|context| context.name != session_title)
                 .map(|context| SessionSlot {
                     title: context.name.clone(),
-                    workspace: Some(Workspace::new(cairn_kube::ClusterSource::from_context(context))),
+                    workspace: None,
+                    lazy: Some(cairn_kube::ClusterSource::from_context(context)),
                     detail: None,
                     ai_view: None,
                     ai_open: false,
@@ -372,6 +376,7 @@ impl Cairn {
         let mut sessions = vec![SessionSlot {
             title: session_title.clone(),
             workspace: None,
+            lazy: None,
             detail: None,
             ai_view: None,
             ai_open: false,
@@ -379,7 +384,7 @@ impl Cairn {
             last_version: 0,
             last_status: 0,
         }];
-        sessions.extend(eager_sessions);
+        sessions.extend(lazy_sessions);
         let workspace = Workspace::new(source);
         let palette_input = cx.new(|cx| TextBox::new("Type a command, resource or object…", cx));
         let menu_query = cx.new(|cx| TextBox::new("Search clusters or namespaces…", cx));
@@ -788,8 +793,15 @@ impl Cairn {
         if index == self.active_session || index >= self.sessions.len() {
             return;
         }
-        let Some(incoming) = self.sessions[index].workspace.take() else {
-            return;
+        let incoming = match self.sessions[index].workspace.take() {
+            Some(workspace) => workspace,
+            None => match self.sessions[index].lazy.take() {
+                Some(source) => {
+                    crate::startup::note(format!("mount session {}", source.label()));
+                    Workspace::new(source)
+                }
+                None => return,
+            },
         };
         let outgoing = std::mem::replace(&mut self.workspace, incoming);
 
@@ -797,6 +809,7 @@ impl Cairn {
         let old_detail = self.detail.take();
         let old_ai = self.ai_view.take();
         self.sessions[old].workspace = Some(outgoing);
+        self.sessions[old].lazy = None;
         self.sessions[old].last_version = self.last_version;
         self.sessions[old].last_status = self.last_status;
         self.sessions[old].detail = old_detail;
@@ -810,6 +823,7 @@ impl Cairn {
         self.ai_view = self.sessions[index].ai_view.take();
         self.ai_open = self.sessions[index].ai_open;
         self.section = self.sessions[index].section;
+        self.sessions[index].lazy = None;
         self.active_session = index;
         self.menu = Menu::None;
         cx.notify();
@@ -837,10 +851,10 @@ impl Cairn {
         cx: &mut Context<Self>,
     ) {
         let title = self.unique_session_title(&source.label(), false);
-        let workspace = Workspace::new(source);
         self.sessions.push(SessionSlot {
             title,
-            workspace: Some(workspace),
+            workspace: None,
+            lazy: Some(source),
             detail: None,
             ai_view: None,
             ai_open: false,
@@ -1070,6 +1084,36 @@ impl Cairn {
             .map(|detail| detail.read(cx).uid().to_string())
     }
 
+    /// Check that a proposal still refers to the exact cluster object it was
+    /// captured against. A cluster switch, delete+recreate (new UID) or any
+    /// object update (new resourceVersion) makes the confirmation stale.
+    fn action_binding_problem(
+        action: &ActionProposal,
+        info: &cairn_kube::ClusterInfo,
+        resource: &cairn_kube::object::Resource,
+    ) -> Option<String> {
+        let Some(binding) = action.binding.as_ref() else {
+            return Some("proposal is not bound to a cluster state".into());
+        };
+        if binding.cluster != info.identity() {
+            return Some("proposal was created against a different cluster".into());
+        }
+        if binding.uid.is_empty() || binding.uid != resource.uid {
+            return Some("target object was replaced or no longer exists".into());
+        }
+        if let Some(expected) = binding.resource_version.as_deref() {
+            let current = resource
+                .raw
+                .get("metadata")
+                .and_then(|metadata| metadata.get("resourceVersion"))
+                .and_then(|version| version.as_str());
+            if current != Some(expected) {
+                return Some("target object changed since the proposal was created".into());
+            }
+        }
+        None
+    }
+
     /// Execute a mutation the model proposed. The operator has already
     /// confirmed it in the panel; this function only validates and dispatches.
     ///
@@ -1128,6 +1172,13 @@ impl Cairn {
                 2,
                 cx,
             );
+            return false;
+        }
+        if let Some(reason) = Self::action_binding_problem(&action, &cluster.info(), &resource) {
+            if let Some((handle, message_id)) = &tracked {
+                handle.mark_failed(*message_id, reason.clone());
+            }
+            self.toast(format!("refused: {reason}"), 2, cx);
             return false;
         }
         let path = format!(
@@ -2489,7 +2540,9 @@ impl Cairn {
                 if let Some(index) = self
                     .sessions
                     .iter()
-                    .position(|slot| slot.title == name && slot.workspace.is_some())
+                    .position(|slot| {
+                        slot.title == name && (slot.workspace.is_some() || slot.lazy.is_some())
+                    })
                 {
                     self.switch_session(index, cx);
                     return;
@@ -3493,7 +3546,11 @@ fn kind_color_for(kind: &TabKind, p: cairn_ui::Palette) -> gpui_kit::Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::{dedupe_session_title, palette_match_score};
+    use super::{Cairn, dedupe_session_title, palette_match_score};
+    use cairn_ai::{ActionBinding, ActionProposal};
+    use cairn_kube::ClusterInfo;
+    use cairn_kube::object::Resource;
+    use serde_json::json;
     use std::collections::BTreeMap;
 
     #[test]
@@ -3552,4 +3609,55 @@ mod tests {
         assert_eq!(score("web", "Deployment", "default", "zzz"), None);
         assert_eq!(score("web", "Deployment", "default", ""), None);
     }
+    #[test]
+    fn an_action_binding_rejects_other_clusters_and_stale_objects() {
+        let resource = Resource::parse(
+            "Pod",
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "api-0",
+                    "namespace": "payments",
+                    "uid": "uid-live",
+                    "resourceVersion": "42"
+                }
+            }),
+        )
+        .expect("resource");
+        let info = ClusterInfo::demo();
+        let mut action: ActionProposal = serde_json::from_value(json!({
+            "action": "delete",
+            "resource": "Pod",
+            "namespace": "payments",
+            "name": "api-0"
+        }))
+        .unwrap();
+        assert!(Cairn::action_binding_problem(&action, &info, &resource).is_some());
+
+        action.binding = Some(ActionBinding {
+            cluster: info.identity(),
+            uid: "uid-live".into(),
+            resource_version: Some("42".into()),
+        });
+        assert!(Cairn::action_binding_problem(&action, &info, &resource).is_none());
+
+        action.binding.as_mut().unwrap().cluster = "other-cluster".into();
+        assert!(Cairn::action_binding_problem(&action, &info, &resource)
+            .unwrap()
+            .contains("different cluster"));
+        action.binding.as_mut().unwrap().cluster = info.identity();
+
+        action.binding.as_mut().unwrap().uid = "uid-old".into();
+        assert!(Cairn::action_binding_problem(&action, &info, &resource)
+            .unwrap()
+            .contains("replaced"));
+        action.binding.as_mut().unwrap().uid = "uid-live".into();
+
+        action.binding.as_mut().unwrap().resource_version = Some("41".into());
+        assert!(Cairn::action_binding_problem(&action, &info, &resource)
+            .unwrap()
+            .contains("changed"));
+    }
+
 }
