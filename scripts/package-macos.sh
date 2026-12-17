@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Assemble Cairn.app from a release binary, the Python payload and the
-# extension directory, then zip it.
+# extension directory, then wrap it in a drag-to-install DMG.
 #
-# Runs on macOS only: it uses codesign and ditto. Inputs come from the
+# Runs on macOS only: it uses codesign and hdiutil. Inputs come from the
 # environment so the GitHub workflow and a local build share one definition.
 set -euo pipefail
 
@@ -87,10 +87,25 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
-ZIP="$OUT/Cairn-$VERSION-macos-arm64.zip"
-rm -f "$ZIP"
-# ditto, not zip: it preserves symlinks and executable bits inside the payload.
-/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+# A bare .app in an archive is not how macOS apps are distributed. Stage the
+# bundle beside a symlink to /Applications: once the DMG is mounted, Finder
+# shows the app and the Applications shortcut, so dragging Cairn.app onto the
+# shortcut is the whole install. The symlink must be absolute and live at the
+# volume root; hdiutil copies it verbatim rather than dereferencing it.
+STAGE="$OUT/.dmg-staging"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+cp -R "$APP" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+
+DMG="$OUT/Cairn-$VERSION-macos-arm64.dmg"
+rm -f "$DMG"
+# UDZO is a compressed, read-only image — the standard format for downloadable
+# macOS apps. hdiutil ships with macOS, so this adds no runner dependency;
+# create-dmg would only buy a custom background, not a different install flow.
+/usr/bin/hdiutil create -volname Cairn -srcfolder "$STAGE" \
+  -ov -format UDZO "$DMG"
+rm -rf "$STAGE"
 
 echo "package-macos: wrote $APP"
-echo "package-macos: wrote $ZIP ($(du -h "$ZIP" | cut -f1))"
+echo "package-macos: wrote $DMG ($(du -h "$DMG" | cut -f1))"

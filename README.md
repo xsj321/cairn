@@ -257,9 +257,9 @@ Download the **Windows x64 setup** asset from
 
 ### macOS (Apple Silicon)
 
-Download `Cairn-0.1.5-macos-arm64.zip`, unzip it, and move `Cairn.app` to `/Applications`.
-Requires **macOS 14 or newer** on Apple Silicon (the bundled DSH runtime declares
-`macosx_14_0_arm64`).
+Download `Cairn-0.1.5-macos-arm64.dmg`, open it, and drag `Cairn.app` onto the
+**Applications** shortcut in the mounted window. Requires **macOS 14 or newer** on
+Apple Silicon (the bundled DSH runtime declares `macosx_14_0_arm64`).
 
 This build is ad-hoc signed but **not notarised**, so Gatekeeper blocks a plain double-click on
 first launch. Either right-click the app and choose **Open**, or clear the attribute once:

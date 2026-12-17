@@ -214,9 +214,9 @@ Key 不在这个文件里。
 
 ### macOS（Apple Silicon）
 
-下载 `Cairn-0.1.5-macos-arm64.zip`，解压后把 `Cairn.app` 放进 `/Applications`。
-要求 **macOS 14 或更新版本**、Apple Silicon（内置 DSH 运行时声明的平台是
-`macosx_14_0_arm64`）。
+下载 `Cairn-0.1.5-macos-arm64.dmg`，打开后把 `Cairn.app` 拖到窗口里的
+**应用程序**快捷方式上即可安装。要求 **macOS 14 或更新版本**、Apple Silicon
+（内置 DSH 运行时声明的平台是 `macosx_14_0_arm64`）。
 
 这个包只做了 ad-hoc 签名、**没有公证**，所以首次双击会被 Gatekeeper 拦下。
 可以右键点击应用选择「打开」，或者执行一次：

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 use gpui_kit::{
     App, AppContext, Bounds, Pixels, Size, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    px, size,
 };
 
 /// Where a support report should live. Next to the preferences, so a user asked
@@ -199,6 +200,35 @@ pub fn install_panic_hook() {
         alert("Cairn stopped unexpectedly", &body);
         previous(info);
     }));
+}
+
+/// Open the workbench from the current environment and display.
+///
+/// Shared by the initial launch and the macOS reopen callback so both compute
+/// scale and bounds the same way: the configured multiplier wins, zero means
+/// automatic from the logical display height, and `CAIRN_WINDOW` can force a
+/// fixed size. Recomputing on reopen matters when the app is reopened on a
+/// different display than the one it was closed on.
+pub fn open_workbench_from_env(cx: &mut App) {
+    let auto = cx
+        .primary_display()
+        .map(|display| {
+            cairn_ui::theme::auto_scale_for_height(f32::from(display.bounds().size.height))
+        })
+        .unwrap_or(1.0);
+    let configured = crate::prefs::ui_scale();
+    cairn_ui::theme::set_ui_scale(if configured > 0.0 { configured } else { auto });
+
+    let requested = std::env::var("CAIRN_WINDOW").ok().and_then(|spec| {
+        let (w, h) = spec.split_once('x')?;
+        Some(size(px(w.parse::<f32>().ok()?), px(h.parse::<f32>().ok()?)))
+    });
+    let bounds = Bounds::centered(
+        None,
+        requested.unwrap_or(size(px(1440.0), px(880.0))),
+        cx,
+    );
+    open_workbench(cx, bounds, requested);
 }
 
 /// Open the workbench, or say why it could not be opened and exit.
