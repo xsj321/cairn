@@ -14,7 +14,7 @@ use cairn_kube::object::{
 };
 use cairn_ui::theme::{FONT_MONO, RADIUS, palette};
 use cairn_ui::widget::{
-    badge, begin_text_selection, copy_button, dot, empty, icon, icon_button, kv, kv_mono,
+    TextBox, badge, begin_text_selection, copy_button, dot, empty, icon, icon_button, kv, kv_mono,
     section_title, segmented, selectable_text,
 };
 use cairn_ui::widget::code::yaml_view;
@@ -264,6 +264,19 @@ pub struct DetailView {
     usage_history: HashMap<String, VecDeque<(i64, i64)>>,
     last_usage: HashMap<String, (i64, i64)>,
     last_sample_at: HashMap<String, Instant>,
+    /// Inline port-forward prompt; present while the operator is choosing a
+    /// local port, and cleared once the forward has been started.
+    forward_prompt: Option<ForwardPrompt>,
+    forward_error: Option<String>,
+    forward_ticker_running: bool,
+}
+
+struct ForwardPrompt {
+    namespace: String,
+    target: String,
+    remote_port: u16,
+    local_port: Entity<TextBox>,
+    open_after: bool,
 }
 
 struct ContainerInfo {
@@ -328,7 +341,124 @@ impl DetailView {
             usage_history: HashMap::new(),
             last_usage: HashMap::new(),
             last_sample_at: HashMap::new(),
+            forward_prompt: None,
+            forward_error: None,
+            forward_ticker_running: false,
         }
+    }
+
+    /// Refresh the inline prompt and active-forward rows while anything they
+    /// show can change underneath the drawer.
+    fn ensure_forward_ticker(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.forward_ticker_running {
+            return;
+        }
+        self.forward_ticker_running = true;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        if this.forward_prompt.is_some() || this.resource_has_forwards(cx) {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn resource_has_forwards(&self, cx: &App) -> bool {
+        let Some((resource, _)) = self.resource(cx) else {
+            return false;
+        };
+        let namespace = resource.namespace.clone().unwrap_or_default();
+        match self.workbench.upgrade() {
+            Some(workbench) => workbench
+                .read(cx)
+                .workspace
+                .port_forwards
+                .iter()
+                .any(|forward| forward_matches(&forward.target, &resource.name)
+                    && forward.namespace == namespace),
+            None => false,
+        }
+    }
+
+    fn open_forward_prompt(
+        &mut self,
+        target: String,
+        namespace: String,
+        remote_port: u16,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let local_default = crate::port_forward::free_local_port()
+            .unwrap_or(remote_port)
+            .to_string();
+        let local_port = cx.new(|cx| {
+            let mut input = TextBox::new("local-port", cx);
+            input.set_text(local_default, cx);
+            input
+        });
+        self.forward_prompt = Some(ForwardPrompt {
+            namespace,
+            target,
+            remote_port,
+            local_port,
+            open_after: true,
+        });
+        self.forward_error = None;
+        self.ensure_forward_ticker(cx);
+        cx.notify();
+    }
+
+    fn cancel_forward_prompt(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        self.forward_prompt = None;
+        self.forward_error = None;
+        cx.notify();
+    }
+
+    fn confirm_forward(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let Some(prompt) = self.forward_prompt.as_ref() else {
+            return;
+        };
+        let local_text = prompt.local_port.read(cx).text().trim().to_string();
+        let local_port = match crate::port_forward::parse_port(&local_text, "Local port") {
+            Ok(port) => port,
+            Err(error) => {
+                self.forward_error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let namespace = prompt.namespace.clone();
+        let target = prompt.target.clone();
+        let remote_port = prompt.remote_port;
+        let open_after = prompt.open_after;
+        let result = match self.workbench.upgrade() {
+            Some(workbench) => workbench.update(cx, |cairn, _| {
+                cairn
+                    .workspace
+                    .start_port_forward(&namespace, &target, local_port, remote_port, open_after)
+            }),
+            None => Err("the workbench is gone".to_string()),
+        };
+        match result {
+            Ok(_) => {
+                self.forward_prompt = None;
+                self.forward_error = None;
+            }
+            Err(error) => self.forward_error = Some(error),
+        }
+        cx.notify();
     }
 
     /// The object this drawer is showing. The AI panel attaches it as context.
@@ -775,6 +905,7 @@ impl Render for DetailView {
             _ => self.details(&resource, &cluster, cx),
         };
 
+        let forward_panel = self.forward_panel(cx);
         let tabs = segmented(
             cx,
             &[("Details", "details"), ("YAML", "yaml"), ("Events", "events")],
@@ -791,6 +922,7 @@ impl Render for DetailView {
             .flex_col()
             .size_full()
             .child(header)
+            .when_some(forward_panel, |el, panel| el.child(panel))
             .child(div().px(px(12.0)).py(px(8.0)).child(tabs))
             .child(body)
             .into_any_element()
@@ -1054,6 +1186,7 @@ impl DetailView {
         let p = palette(cx);
         let weak_delete = self.workbench.clone();
         let detail_entity = cx.entity().downgrade();
+        let detail_forward = cx.entity();
         let delete_entity = detail_entity.clone();
         let rollback_entity = detail_entity.clone();
         let store_delete = cluster.store();
@@ -1602,16 +1735,22 @@ impl DetailView {
                 } else {
                     format!("service/{}", pod_name)
                 };
-                let weak = self.workbench.clone();
+                let namespace = resource
+                    .namespace
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string());
+                let remote_port = default_forward_port(resource);
+                let detail = detail_forward.clone();
                 el.child(action_button(
                     "open-forward",
                     IconName::Plug,
                     "Forward",
                     p.accent,
-                    move |_, window, cx| {
+                    move |_, _, cx| {
                         let target = target.clone();
-                        let _ = weak.update(cx, |this, cx| {
-                            this.open_port_forward(target, window, cx);
+                        let namespace = namespace.clone();
+                        detail.update(cx, |this, cx| {
+                            this.open_forward_prompt(target, namespace, remote_port, cx);
                         });
                     },
                 ))
@@ -1681,6 +1820,10 @@ impl DetailView {
         }
 
         if let Some(section) = self.ports_section(resource, cx) {
+            sections.push(section);
+        }
+
+        if let Some(section) = self.forward_rows_section(resource, cx) {
             sections.push(section);
         }
 
@@ -1782,9 +1925,13 @@ impl DetailView {
                         ),
                 );
             if can_forward {
-                let workbench = self.workbench.clone();
+                let detail = cx.entity();
                 let target = option.target.clone();
                 let port = option.port;
+                let namespace = resource
+                    .namespace
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string());
                 row = row.child(
                     div()
                         .id(SharedString::from(format!("{row_id}-start")))
@@ -1800,10 +1947,11 @@ impl DetailView {
                         .border_color(p.border)
                         .cursor_pointer()
                         .hover(|style| style.bg(p.hover))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             let target = target.clone();
-                            let _ = workbench.update(cx, |this, cx| {
-                                this.open_port_forward_with_port(target, port, window, cx);
+                            let namespace = namespace.clone();
+                            detail.update(cx, |this, cx| {
+                                this.open_forward_prompt(target, namespace, port, cx);
                             });
                         })
                         .child(icon(IconName::PlugZap, 11.0, p.accent))
@@ -1824,6 +1972,344 @@ impl DetailView {
                 .gap(px(2.0))
                 .mt(px(12.0))
                 .child(section_title("Ports"))
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    /// The inline port-forward prompt: choose a local port, optionally open the
+    /// URL once the tunnel is ready, and start it without leaving the drawer.
+    fn forward_panel(&mut self, cx: &mut gpui_kit::Context<Self>) -> Option<AnyElement> {
+        let (namespace, target, remote_port, local_port, open_after) = {
+            let prompt = self.forward_prompt.as_ref()?;
+            (
+                prompt.namespace.clone(),
+                prompt.target.clone(),
+                prompt.remote_port,
+                prompt.local_port.clone(),
+                prompt.open_after,
+            )
+        };
+        let p = palette(cx);
+        let error = self.forward_error.clone();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .mx(px(12.0))
+            .mb(px(8.0))
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.accent)
+            .bg(p.panel)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(IconName::PlugZap, 12.0, p.accent))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Port forward"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_family(FONT_MONO)
+                            .text_color(p.text_faint)
+                            .child(format!("{namespace}:{target}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child("Local port"),
+                    )
+                    .child(div().w(px(90.0)).child(local_port))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("forward-open-after")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                if let Some(prompt) = this.forward_prompt.as_mut() {
+                                    prompt.open_after = !prompt.open_after;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w(px(13.0))
+                                    .h(px(13.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(3.0))
+                                    .border_1()
+                                    .border_color(if open_after { p.accent } else { p.border })
+                                    .when(open_after, |el| {
+                                        el.child(icon(IconName::Check, 9.0, p.accent))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child("Open browser when ready"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(p.text_muted)
+                    .font_family(FONT_MONO)
+                    .child(format!("127.0.0.1 → {remote_port}")),
+            );
+        if let Some(error) = error {
+            panel = panel.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(p.danger)
+                    .child(error),
+            );
+        }
+        panel = panel
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("forward-prompt-start")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(p.accent)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.confirm_forward(cx)),
+                            )
+                            .child(icon(IconName::PlugZap, 11.0, p.accent))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text)
+                                    .child("Start forward"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("forward-prompt-cancel")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.cancel_forward_prompt(cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child("Cancel"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(p.text_faint)
+                    .child("Runs through kubectl on a child-process fiber; traffic already sent is not rolled back."),
+            );
+        Some(panel.into_any_element())
+    }
+
+    /// Active forwards whose target matches this object, so the operator can
+    /// open or stop them from the drawer where they were started.
+    fn forward_rows_section(
+        &mut self,
+        resource: &Resource,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> Option<AnyElement> {
+        let namespace = resource.namespace.clone().unwrap_or_default();
+        let Some(workbench) = self.workbench.upgrade() else {
+            return None;
+        };
+        let p = palette(cx);
+        struct ActiveForward {
+            id: u64,
+            label: String,
+            state: &'static str,
+            color: gpui_kit::Rgba,
+            url: Option<String>,
+        }
+        let rows_data: Vec<ActiveForward> = workbench
+            .read(cx)
+            .workspace
+            .port_forwards
+            .iter()
+            .filter(|forward| {
+                forward.namespace == namespace && forward_matches(&forward.target, &resource.name)
+            })
+            .map(|forward| {
+                let snapshot = forward.snapshot();
+                let (state, color) = if snapshot.ready {
+                    ("forwarding", p.success)
+                } else if snapshot.alive {
+                    ("connecting", p.warning)
+                } else {
+                    ("retrying", p.text_muted)
+                };
+                ActiveForward {
+                    id: forward.id,
+                    label: format!(
+                        "127.0.0.1:{} → {}",
+                        forward.local_port, forward.remote_port
+                    ),
+                    state,
+                    color,
+                    url: snapshot.ready.then(|| forward.local_url()),
+                }
+            })
+            .collect();
+        if rows_data.is_empty() {
+            return None;
+        }
+        let rows: Vec<AnyElement> = rows_data
+            .into_iter()
+            .map(|row| {
+                let mut el = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .py(px(4.0))
+                    .child(dot(row.color, 6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_family(FONT_MONO)
+                                    .text_color(p.text)
+                                    .child(row.label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(row.color)
+                                    .child(format!("{} · fiber #{}", row.state, row.id)),
+                            ),
+                    );
+                if let Some(url) = row.url.clone() {
+                    let url_for_click = url.clone();
+                    let weak = self.workbench.clone();
+                    el = el.child(
+                        div()
+                            .id(SharedString::from(format!("detail-pf-open-{}", row.id)))
+                            .occlude()
+                            .h(px(21.0))
+                            .px(px(7.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                if let Err(error) =
+                                    crate::port_forward::open_in_browser(&url_for_click)
+                                {
+                                    let _ = weak.update(cx, |cairn, cx| {
+                                        cairn.toast(
+                                            format!("could not open browser: {error}"),
+                                            2,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child("Open"),
+                            ),
+                    );
+                }
+                let weak = self.workbench.clone();
+                let id = row.id;
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("detail-pf-stop-{id}")))
+                        .occlude()
+                        .h(px(21.0))
+                        .px(px(7.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(p.border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = weak.update(cx, |cairn, _| {
+                                cairn.workspace.stop_port_forward(id);
+                            });
+                        })
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(p.danger)
+                                .child("Stop"),
+                        ),
+                )
+                .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .mt(px(12.0))
+                .child(section_title("Active forwards"))
                 .children(rows)
                 .into_any_element(),
         )
@@ -4973,6 +5459,21 @@ struct ForwardOption {
     target: String,
     port: u16,
     protocol: String,
+}
+
+/// The remote port prefilled when the header Forward button is clicked.
+fn default_forward_port(resource: &Resource) -> u16 {
+    port_forward_options(resource)
+        .into_iter()
+        .find(|option| option.protocol == "TCP")
+        .map(|option| option.port)
+        .unwrap_or(80)
+}
+
+/// Whether a forward target (`pod/name`, `service/name`, `svc/name`, or a
+/// bare name) refers to the object called `name`.
+fn forward_matches(target: &str, name: &str) -> bool {
+    target == name || target.rsplit('/').next() == Some(name)
 }
 
 /// Ports offered for local forwarding. Pods and Services forward directly;

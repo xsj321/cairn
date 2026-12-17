@@ -159,11 +159,13 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   line left readable. The tab strip has left/right arrows that light up only when the open tabs
   overflow; they scroll the strip a page at a time.
 - Pods, Services and EndpointSlices show their listening ports in both the table and the drawer.
-  A port row's Forward opens the port-forward pane with target, local and remote port prefilled
-  and starts it immediately; the pane owns one component fiber per tunnel, reports ready/retrying
-  state, reconnects with bounded backoff and stops the child from the fiber's inverse. Simulated
-  clusters refuse to start one, and a missing `kubectl` is shown instead of looking like a dead
-  button.
+  Forward in the drawer header or beside a port opens an inline local-port prompt there; starting
+  it registers a session forward owned by the workspace, shows active forwards under the object,
+  and opens the local URL in the browser once the listener is ready. Each tunnel is a component
+  fiber that reports ready/retrying state, reconnects with bounded backoff and stops the child
+  from the fiber's inverse. The Port forwards page under Network lists every session forward with
+  Open and Stop; simulated clusters refuse to start one, and a missing `kubectl` is shown instead
+  of looking like a dead button.
 - Resource tables have meaningful per-kind columns, sorting, filtering, namespace scoping and
   per-kind preferences that survive restarts. Default columns size to their content while manual
   widths stay pinned; dragging one divider changes only that column, and overflowing columns are
