@@ -573,16 +573,23 @@ impl KubeClient {
         Ok((items, version))
     }
 
-    /// Read one watch connection. The stream ends on the server's timeout, on
-    /// EOF, or when `stop` is set; each connection is deliberately bounded so a
-    /// flaky stream cannot pin a worker or grow without limit.
-    pub fn watch(
+    /// Read one watch connection, delivering each frame as it arrives. The
+    /// stream ends on the server's timeout, on EOF, when `stop` is set, or
+    /// after the per-connection event bound; callers pass a callback so the
+    /// store updates without waiting for the connection to close. `on_event`
+    /// errors abort the stream because a half-applied frame sequence would
+    /// leave the local snapshot wrong.
+    pub fn watch<F>(
         &self,
         path: &str,
         resource_version: &str,
         timeout_seconds: u32,
         stop: &AtomicBool,
-    ) -> Result<Vec<WatchEvent>, ClientError> {
+        mut on_event: F,
+    ) -> Result<(), ClientError>
+    where
+        F: FnMut(WatchEvent) -> Result<(), String>,
+    {
         let mut url = format!(
             "{}{}?watch=true&allowWatchBookmarks=true&timeoutSeconds={}&resourceVersion={}",
             self.base,
@@ -617,7 +624,7 @@ impl KubeClient {
         };
 
         const MAX_EVENTS: usize = 20_000;
-        let mut events = Vec::new();
+        let mut seen = 0usize;
         let mut line = String::new();
         let mut reader = BufReader::new(response.into_reader());
         loop {
@@ -638,13 +645,14 @@ impl KubeClient {
                 )));
             }
             if let Some(event) = parse_watch_frame(&line)? {
-                events.push(event);
-                if events.len() >= MAX_EVENTS {
+                on_event(event).map_err(ClientError::Api)?;
+                seen += 1;
+                if seen >= MAX_EVENTS {
                     break;
                 }
             }
         }
-        Ok(events)
+        Ok(())
     }
 }
 

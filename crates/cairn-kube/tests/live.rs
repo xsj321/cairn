@@ -344,3 +344,77 @@ fn a_provider_metric_survives_the_next_object_snapshot() {
         Some(7)
     );
 }
+
+#[test]
+fn watch_events_reach_the_callback_before_the_stream_closes() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (delivered_tx, delivered_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).expect("request");
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                break;
+            }
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .expect("headers");
+        let first = format!(
+            "{{\"type\":\"ADDED\",\"object\":{}}}\n",
+            pod("streamed", "default")
+        );
+        let chunk = format!("{:x}\r\n{}\r\n", first.len(), first);
+        stream.write_all(chunk.as_bytes()).expect("first chunk");
+        stream.flush().expect("flush");
+        // If the client waits for EOF before delivering events, this times out
+        // and the watch callback is proven not to be streaming.
+        let delivered_while_open = delivered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok();
+        let second =
+            "{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"77\"}}}\n";
+        let tail = format!("{:x}\r\n{}\r\n0\r\n\r\n", second.len(), second);
+        stream.write_all(tail.as_bytes()).expect("tail");
+        stream.flush().expect("flush tail");
+        delivered_while_open
+    });
+
+    let client = KubeClient::from_context(&context_for(format!("http://{addr}"))).expect("client");
+    let stop = AtomicBool::new(false);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_in_callback = seen.clone();
+    client
+        .watch(
+            "/api/v1/namespaces/default/pods",
+            "0",
+            8,
+            &stop,
+            move |event| {
+                seen_in_callback.lock().unwrap().push((
+                    event.resource_version.clone(),
+                    event.object["metadata"]["name"].as_str().map(str::to_string),
+                ));
+                let _ = delivered_tx.send(());
+                Ok(())
+            },
+        )
+        .expect("watch");
+    assert!(
+        server.join().expect("server"),
+        "watch must deliver each frame while the connection is still open"
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].1.as_deref(), Some("streamed"));
+    assert_eq!(seen[1].0.as_deref(), Some("77"));
+}
