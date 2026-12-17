@@ -27,8 +27,12 @@ const BACKOFF: Duration = Duration::from_secs(6);
 /// A watch connection is short-lived: the server closes it at this timeout and
 /// the watcher reconnects from the last event's resource version.
 const WATCH_TIMEOUT: u32 = 8;
-/// How many consecutive watch failures justify a relist, then polling.
+/// How many consecutive watch failures justify a final relist, then polling.
 const WATCH_RETRIES: u32 = 3;
+#[cfg(not(test))]
+const WATCH_RETRY_DELAY: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const WATCH_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 /// One full pass over every kind. Returns the object count and the first error.
 /// Exposed so tests can drive a pass without starting a thread.
@@ -133,20 +137,6 @@ fn apply_watch_event(store: &Store, kind: &'static str, event: WatchEvent) -> Re
     Ok(())
 }
 
-fn apply_watch_batch(
-    store: &Store,
-    kind: &'static str,
-    events: Vec<WatchEvent>,
-    mut version: String,
-) -> Result<String, String> {
-    for event in events {
-        apply_watch_event(store, kind, event.clone())?;
-        if let Some(next) = event.resource_version {
-            version = next;
-        }
-    }
-    Ok(version)
-}
 
 fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
     let steps = duration.as_millis().div_ceil(100).max(1) as u32;
@@ -160,6 +150,8 @@ fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
 
 /// One kind's watcher. The state is local to the thread: no global cursors, no
 /// shared watcher registry, and shutdown is one flag owned by the connection.
+/// Each frame is applied to the store as it arrives; when the watch path keeps
+/// failing even after a relist, the worker reports polling and stays there.
 fn watch_kind(
     handle: ClusterHandle,
     client: KubeClient,
@@ -178,54 +170,58 @@ fn watch_kind(
         }
         let Some(api) = api_for(kind) else { return };
         let path = api.path(None);
-        match client.watch(&path, &version, WATCH_TIMEOUT, &stop) {
-            Ok(events) => {
+        let mut streamed_version = version.clone();
+        let result = client.watch(
+            &path,
+            &version,
+            WATCH_TIMEOUT,
+            &stop,
+            |event| {
+                let next_version = event.resource_version.clone();
+                apply_watch_event(&store, kind, event)?;
+                if let Some(next) = next_version {
+                    streamed_version = next;
+                }
+                Ok(())
+            },
+        );
+        version = streamed_version;
+        match result {
+            Ok(()) => {
                 if !announced {
                     handle.set_sync_mode(kind, SyncMode::Watch);
                     announced = true;
                 }
                 failures = 0;
-                match apply_watch_batch(&store, kind, events, version.clone()) {
-                    Ok(next) => version = next,
-                    Err(_) => failures += 1,
-                }
+                // A server that closes immediately must not spin a hot
+                // reconnect loop; normal streams close after their timeout.
+                sleep_interruptible(&stop, Duration::from_millis(100));
+                continue;
             }
-            Err(ClientError::Gone(_)) => {
-                // The server no longer buffers from this cursor. Relist before
-                // watching again; incremental events cannot reconstruct it.
-                match sync_kind(&client, &store, kind) {
-                    Ok((_, Some(next))) => {
+            Err(error) => {
+                failures += 1;
+                // `410 Gone` means this cursor expired. Relist to recover the
+                // snapshot before retrying, but do not reset the failure count:
+                // a server that keeps rejecting watch must still degrade to
+                // polling instead of silently reconnecting forever while the
+                // status line claims watch.
+                if matches!(error, ClientError::Gone(_)) && failures < WATCH_RETRIES {
+                    if let Ok((_, Some(next))) = sync_kind(&client, &store, kind) {
                         version = next;
-                        failures = 0;
                     }
-                    Ok((_, None)) => failures += 1,
-                    Err(_) => failures += 1,
                 }
             }
-            Err(_) => failures += 1,
         }
 
         if failures >= WATCH_RETRIES {
-            match sync_kind(&client, &store, kind) {
-                Ok((_, Some(next))) => {
-                    version = next;
-                    failures = 0;
-                    sleep_interruptible(&stop, Duration::from_secs(1));
-                    continue;
-                }
-                Ok((_, None)) => {
-                    handle.set_sync_mode(kind, SyncMode::Polling);
-                    poll_kind(&client, &store, kind, &stop);
-                    return;
-                }
-                Err(_) => {
-                    failures = 0;
-                    sleep_interruptible(&stop, BACKOFF);
-                }
-            }
-        } else {
-            sleep_interruptible(&stop, Duration::from_secs(1));
+            // One final relist catches up any missed changes; from here the
+            // worker polls and the status reports polling as the active path.
+            let _ = sync_kind(&client, &store, kind);
+            handle.set_sync_mode(kind, SyncMode::Polling);
+            poll_kind(&client, &store, kind, &stop);
+            return;
         }
+        sleep_interruptible(&stop, WATCH_RETRY_DELAY);
     }
 }
 
@@ -499,24 +495,125 @@ mod tests {
     #[test]
     fn watch_events_mutate_the_indexed_store() {
         let store = Store::new();
-        let version = apply_watch_batch(
-            &store,
-            "Pod",
-            vec![watch_event(WatchEventKind::Added, "pod-1")],
-            "0".into(),
-        )
-        .unwrap();
-        assert_eq!(version, "rv-pod-1");
+        apply_watch_event(&store, "Pod", watch_event(WatchEventKind::Added, "pod-1")).unwrap();
         assert_eq!(store.count("Pod"), 1);
         assert!(store.get_by("Pod", Some("payments"), "pod-1").is_some());
 
-        apply_watch_batch(
-            &store,
-            "Pod",
-            vec![watch_event(WatchEventKind::Deleted, "pod-1")],
-            version,
-        )
-        .unwrap();
+        apply_watch_event(&store, "Pod", watch_event(WatchEventKind::Deleted, "pod-1")).unwrap();
         assert_eq!(store.count("Pod"), 0);
+    }
+
+    #[test]
+    fn repeated_gone_responses_fall_back_to_polling_without_claiming_watch() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::path::PathBuf;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        use crate::client::KubeClient;
+        use crate::cluster::ClusterInfo;
+        use crate::kubeconfig::KubeContext;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+        let server = thread::spawn(move || {
+            while !server_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                        let mut request_line = String::new();
+                        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        loop {
+                            let mut header = String::new();
+                            if reader.read_line(&mut header).unwrap_or(0) == 0
+                                || header.trim().is_empty()
+                            {
+                                break;
+                            }
+                        }
+                        let (status, body) = if request_line.contains("watch=true") {
+                            server_attempts.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "410 Gone",
+                                r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"too old resource version","reason":"Expired","code":410}"#
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"42"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"api-0","namespace":"payments","uid":"uid-api-0"}}]}"#
+                                    .to_string(),
+                            )
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let context = KubeContext {
+            name: "test".into(),
+            cluster: "test".into(),
+            server: format!("http://{addr}"),
+            user: "tester".into(),
+            namespace: "payments".into(),
+            token: Some("secret-token".into()),
+            ca_path: None,
+            ca_data: None,
+            cert_path: None,
+            cert_data: None,
+            key_path: None,
+            key_data: None,
+            insecure: false,
+            username: None,
+            password: None,
+            exec: None,
+            auth_provider: None,
+            file: None,
+            base_dir: PathBuf::from("."),
+        };
+        let client = KubeClient::from_context(&context).expect("client");
+        let store = Store::new();
+        let cluster = ClusterHandle::new(ClusterInfo::demo(), store.clone(), || {});
+        let watcher = {
+            let handle = cluster.clone();
+            let client = client.clone();
+            let store = store.clone();
+            let stop = stop.clone();
+            thread::spawn(move || {
+                watch_kind(handle, client, store, "Pod", "1".into(), stop)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cluster.sync_modes().get("Pod") != Some(&SyncMode::Polling) {
+            assert!(
+                Instant::now() < deadline,
+                "persistent watch failures must switch the kind to polling"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(attempts.load(Ordering::SeqCst) >= WATCH_RETRIES as usize);
+        assert_eq!(cluster.status().sync, "polling · 1 kinds");
+        assert_eq!(store.count("Pod"), 1, "the final relist must populate the store");
+        stop.store(true, Ordering::Relaxed);
+        watcher.join().expect("watcher");
+        server.join().expect("server");
     }
 }
