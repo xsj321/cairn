@@ -638,35 +638,6 @@ impl Cairn {
         self.open_with_seed(kind, None, None, false, window, cx);
     }
 
-    /// Open the port-forward workspace with a resource target prefilled.
-    pub fn open_port_forward(
-        &mut self,
-        target: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_with_seed(TabKind::PortForwards, Some(target), None, false, window, cx);
-    }
-
-    /// Open the forward pane from a listening port row: prefilled target and
-    /// port, starting the tunnel immediately.
-    pub fn open_port_forward_with_port(
-        &mut self,
-        target: String,
-        port: u16,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_with_seed(
-            TabKind::PortForwards,
-            Some(target),
-            Some((port, port)),
-            true,
-            window,
-            cx,
-        );
-    }
-
     fn open_with_seed(
         &mut self,
         kind: TabKind,
@@ -725,8 +696,10 @@ impl Cairn {
                 "ServiceAccount" | "Role" | "ClusterRole" | "RoleBinding" => Section::Access,
                 _ => Section::Workloads,
             },
-            TabKind::Helm | TabKind::Catalog | TabKind::Composition | TabKind::Extensions
-            | TabKind::PortForwards => Section::Extend,
+            TabKind::Helm | TabKind::Catalog | TabKind::Composition | TabKind::Extensions => {
+                Section::Extend
+            }
+            TabKind::PortForwards => Section::Network,
             TabKind::Create => self.section,
             TabKind::ExtensionPanel { .. } => Section::Extend,
             _ => self.section,
@@ -1377,6 +1350,7 @@ impl Cairn {
                 (IconName::Network, "Services", TabKind::Resources { kind: "Service", namespace: None }),
                 (IconName::Globe, "Ingresses", TabKind::Resources { kind: "Ingress", namespace: None }),
                 (IconName::GitBranch, "Endpoint Slices", TabKind::Resources { kind: "EndpointSlice", namespace: None }),
+                (IconName::PlugZap, "Port forwards", TabKind::PortForwards),
             ],
             Section::Storage => vec![
                 (IconName::HardDrive, "Claims", TabKind::Resources { kind: "PersistentVolumeClaim", namespace: None }),
