@@ -168,9 +168,11 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   per-kind preferences that survive restarts. Default columns size to their content while manual
   widths stay pinned; dragging one divider changes only that column, and overflowing columns are
   dropped from the right. Rows support checkbox/Ctrl/Shift multi-select, copy, batch delete and
-  restart, plus a hover `…`/right-click context menu. Opening a row shows the detail drawer as an
-  overlay starting at half the content area and drag-resizable from 50% to 100%, so the table
-  behind it never gets squeezed. The namespace filter is searchable and multi-select.
+  restart, plus a hover `…`/right-click context menu. Batch delete and restart require a second
+  confirmation tied to the exact selection and report failures instead of dropping them. Opening
+  a row shows the detail drawer as an overlay starting at half the content area and drag-resizable
+  from 50% to 100%, so the table behind it never gets squeezed. The namespace filter is searchable
+  and multi-select.
 - Expanded metric charts keep an independent time range per metric (30m/1h/3h/8h/12h), query
   Prometheus history for that interval when a Prometheus provider is active, and fall back to
   live in-memory samples without one. Container CPU/memory cards expand with the same chart and
@@ -178,10 +180,12 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   same colour as their legend entries.
   Drawer text joins one selection document so it can be selected and copied with Ctrl/Cmd+C,
   and Pod CPU/memory sparkline controls sit at the right edge of their rows.
-- Background cluster setup fans discovery and the first sync across workers, retries a failed
-  initial connection five times with backoff, and keeps other kubeconfig contexts warm as
-  background sessions. Context aliases, collapsible left rail, a themed custom title bar and
-  automatic or manual UI scale (75%–200%) are stored in the window preferences.
+- Background cluster setup fans discovery and the first sync across workers and retries a failed
+  initial connection five times with backoff. Other kubeconfig contexts appear as sessions but
+  create their workspace, cluster worker and AI handle only when first switched to; the AI Python
+  probe and DSH bridge likewise start when the assistant is first used. Context aliases,
+  collapsible left rail, a themed custom title bar and automatic or manual UI scale (75%–200%)
+  are stored in the window preferences.
 - Pod and Node tables and drawers show CPU in millicores (always suffixed `m`, never an unlabelled
   core fraction), memory in MiB/GiB, and network receive/transmit rates from Prometheus. Drawer
   charts mark requests and limits for pods, and capacity, total requests and total limits for
@@ -322,8 +326,10 @@ Cairn would rather say "not implemented" than fake a result:
   API servers before 1.30 expose exec only over SPDY. Cairn reports that refusal rather than
   quietly falling back to a line-oriented command runner. Since 1.35 the upgrade also needs
   `create` on `pods/exec`, in addition to `get`.
-- **Polling, not watch.** One list request per kind every 3 seconds, backing off on failure.
-  Deterministic and never silently dead, but not the lowest-latency option at large scale.
+- **Watch, with an honest polling fallback.** Each kind streams a `resourceVersion` watch and
+  applies frames as they arrive; a server or proxy that cannot sustain the watch after repeated
+  failures triggers a final relist and switches that kind to 3-second polling, and the status
+  line reports which path is active.
 - **Prometheus discovery is service-based.** Cairn lists Services and recognises the naming and
   label conventions the Operator and common charts use; it does not read `monitoring.coreos.com`
   resources, discover GKE Managed Prometheus, or use recording rules. The discovered service is
@@ -346,10 +352,10 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 ## Tests
 
 ```bash
-cargo test --workspace
+cargo test --workspace --exclude cairn-ext-sample
 ```
 
-188 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+230 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and
