@@ -29,11 +29,14 @@ host AI panel ── assembles K8s context / renders the conversation / runs an 
 
 The component **never touches the cluster**. The panel assembles the context from the store
 (the selected object's YAML, a cluster summary, unhealthy pods, Warning events), and a Secret's
-`data` / `stringData` are replaced with `<redacted>` before anything leaves the process. The
-model can only **propose** an action; the host checks that the target exists and is of an
-allowed kind, then requires two separate clicks to confirm. This is the emission boundary of
-paper §6.1: once written, it cannot be taken back, and the interface does not pretend
-otherwise.
+`data` / `stringData` plus its `kubectl.kubernetes.io/last-applied-configuration` annotation
+are replaced with `<redacted>` before anything leaves the process. The model can only
+**propose** an action; the host binds the proposal to the current cluster identity, target UID
+and `metadata.resourceVersion` when it first appears, checks that the target still exists and
+is of an allowed kind, then requires two separate clicks to confirm. A cluster switch or an
+object update/replacement makes the card stale and the write is refused. This is the emission
+boundary of paper §6.1: once written, it cannot be taken back, and the interface does not
+pretend otherwise.
 
 ## 2. Runtime (bundled with Cairn)
 
@@ -50,9 +53,10 @@ extensions/
   cairn.ai.assistant.json
 ```
 
-- **Usable on activation**: when the component loads it finds the interpreter at
-  `runtime/python` next to `Cairn.exe` and verifies `import deepseek_harness`; once that passes
-  it is ready. No first-run download, no pip, no dependency on a system Python.
+- **Usable on first use**: the component loads lazily, so creating a workspace does not spawn
+  Python. When the assistant is first opened or used, Cairn finds the interpreter at
+  `runtime/python` next to `Cairn.exe`, verifies `import deepseek_harness`, and starts the DSH
+  bridge if a key is present. No first-run download, no pip, no dependency on a system Python.
 - The runtime path can be overridden explicitly: `CAIRN_PYTHON` points at another interpreter
   that has the SDK (for development). By default the bundled `runtime/python` always wins.
 - If `runtime/python` is missing the panel shows **Runtime missing** and asks you to reinstall
@@ -186,8 +190,6 @@ Allowed actions (everything else is refused):
 
 ## 5. Not implemented yet
 
-- **Separate display of reasoning tokens**: body `text-delta` is already rendered token by
-  token; `reasoning-delta` is not shown yet.
 - **Concurrent requests**: only one prompt at a time; cancelling replaces the child process and
   keeps the DSH session id.
 - **The model calling tools directly**: the model can only return structured action proposals,
