@@ -20,6 +20,85 @@ use crate::app::Cairn;
 use crate::prefs;
 use crate::state::plural;
 
+type BatchTargets = Vec<(String, String)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchAction {
+    Delete,
+    Restart,
+}
+
+impl BatchAction {
+    fn verb(self) -> &'static str {
+        match self {
+            BatchAction::Delete => "delete",
+            BatchAction::Restart => "restart",
+        }
+    }
+}
+
+/// A confirmation is valid only for the same action and the exact object set
+/// it was armed against. Changing the selection re-arms instead of letting a
+/// stale "confirm" hit rows the operator did not see when they clicked.
+fn batch_confirmation_matches(
+    confirmed: Option<&(BatchAction, BatchTargets)>,
+    action: BatchAction,
+    current: &[(String, String)],
+) -> bool {
+    confirmed.is_some_and(|(armed, targets)| *armed == action && targets.as_slice() == current)
+}
+
+fn batch_outcome(verb_past: &str, succeeded: usize, failed: &[String]) -> (String, u8) {
+    if failed.is_empty() {
+        (
+            format!(
+                "{verb_past} {succeeded} object{}",
+                if succeeded == 1 { "" } else { "s" }
+            ),
+            1,
+        )
+    } else {
+        let detail = failed
+            .iter()
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        (
+            format!(
+                "{verb_past} {succeeded}, {} failed: {detail}{}",
+                failed.len(),
+                if failed.len() > 2 { "…" } else { "" }
+            ),
+            2,
+        )
+    }
+}
+
+fn set_restart_annotation(value: &mut serde_json::Value, stamp: &str) -> bool {
+    let Some(template) = value
+        .get_mut("spec")
+        .and_then(|spec| spec.get_mut("template"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    let metadata = template
+        .entry("metadata")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(metadata) = metadata.as_object_mut() else {
+        return false;
+    };
+    let annotations = metadata
+        .entry("annotations")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(annotations) = annotations.as_object_mut() else {
+        return false;
+    };
+    annotations.insert("kubectl.kubernetes.io/restartedAt".into(), serde_json::json!(stamp));
+    true
+}
+
 pub struct ResourceListView {
     workbench: WeakEntity<Cairn>,
     #[allow(dead_code)]
@@ -51,6 +130,12 @@ pub struct ResourceListView {
     /// Pod network columns are only offered when at least one row has a
     /// measured network rate; otherwise they would be a column of dashes.
     show_net: bool,
+    /// Batch action waiting for its second confirmation, tied to the exact
+    /// selection snapshot that was armed.
+    batch_confirm: Option<(BatchAction, BatchTargets)>,
+    batch_busy: bool,
+    /// Last batch outcome for the bar while failed rows remain selected.
+    batch_notice: Option<(String, u8)>,
 }
 
 impl ResourceListView {
@@ -93,6 +178,9 @@ impl ResourceListView {
             // demo script can show it without synthesising a click.
             columns_open: std::env::var("CAIRN_COLUMNS").is_ok_and(|value| value == "1"),
             show_net,
+            batch_confirm: None,
+            batch_busy: false,
+            batch_notice: None,
         };
         // A table that only re-renders when its parent happens to repaint can
         // show the snapshot it saw first for minutes. Polling the version is
@@ -281,6 +369,8 @@ impl ResourceListView {
         self.multi_selected.clear();
         self.selection_anchor = None;
         self.context_menu = None;
+        self.batch_confirm = None;
+        self.batch_notice = None;
         self.cache_version = u64::MAX;
         cx.notify();
     }
@@ -324,98 +414,205 @@ impl ResourceListView {
             .collect()
     }
 
-    fn batch_delete(&mut self, cx: &mut gpui_kit::Context<Self>) {
+    fn arm_batch(&mut self, action: BatchAction, cx: &mut gpui_kit::Context<Self>) {
+        let targets = self.selected_paths();
+        if targets.is_empty() {
+            return;
+        }
+        let count = targets.len();
+        self.context_menu = None;
+        self.batch_confirm = Some((action, targets));
+        self.batch_notice = Some((
+            format!(
+                "Confirm {} of {count} selected object{}: click again to execute; this cannot be undone.",
+                action.verb(),
+                if count == 1 { "" } else { "s" }
+            ),
+            2,
+        ));
+        cx.notify();
+    }
+
+    fn confirm_batch(&mut self, action: BatchAction, cx: &mut gpui_kit::Context<Self>) {
+        if self.batch_busy {
+            return;
+        }
+        let current = self.selected_paths();
+        if current.is_empty() {
+            self.batch_confirm = None;
+            self.batch_notice = None;
+            cx.notify();
+            return;
+        }
+        if !batch_confirmation_matches(self.batch_confirm.as_ref(), action, &current) {
+            let count = current.len();
+            self.batch_confirm = Some((action, current));
+            self.batch_notice = Some((
+                format!(
+                    "Confirm {} of {count} selected object{}: click again to execute; this cannot be undone.",
+                    action.verb(),
+                    if count == 1 { "" } else { "s" }
+                ),
+                2,
+            ));
+            cx.notify();
+            return;
+        }
+        let Some((_, targets)) = self.batch_confirm.take() else {
+            return;
+        };
+        match action {
+            BatchAction::Delete => self.batch_delete(targets, cx),
+            BatchAction::Restart => self.batch_restart(targets, cx),
+        }
+    }
+
+    fn batch_delete(&mut self, targets: BatchTargets, cx: &mut gpui_kit::Context<Self>) {
         let Some(cluster) = self.cluster(cx) else {
+            self.batch_notice = Some(("No cluster connected".into(), 2));
+            cx.notify();
             return;
         };
         let store = cluster.store();
         let client = cluster.client();
-        let paths = self.selected_paths();
         let weak = cx.entity().downgrade();
-        let uids: Vec<String> = paths.iter().map(|(uid, _)| uid.clone()).collect();
         if let Some(client) = client {
+            self.batch_busy = true;
+            self.batch_confirm = None;
+            self.batch_notice = None;
+            cx.notify();
             cx.spawn(async move |_, cx| {
-                let removed = cx
+                let result = cx
                     .background_executor()
                     .spawn(async move {
                         let mut removed = Vec::new();
-                        for (uid, path) in paths {
-                            if client.delete(&path).is_ok() {
-                                removed.push(uid);
+                        let mut failed = Vec::new();
+                        for (uid, path) in targets {
+                            match client.delete(&path) {
+                                Ok(()) => removed.push(uid),
+                                Err(error) => failed.push(format!("{path}: {error}")),
                             }
                         }
-                        removed
+                        (removed, failed)
                     })
                     .await;
+                let (removed, failed) = result;
+                let succeeded = removed.len();
+                let notice = batch_outcome("Deleted", succeeded, &failed);
                 let _ = weak.update(cx, |this, cx| {
                     for uid in removed {
                         store.remove(&uid);
                         this.multi_selected.remove(&uid);
                     }
+                    this.batch_busy = false;
+                    this.batch_notice = Some(notice.clone());
                     this.cache_version = u64::MAX;
+                    let _ = this.workbench.update(cx, |workbench, cx| {
+                        workbench.toast(notice.0.clone(), notice.1, cx);
+                    });
                     cx.notify();
                 });
             })
             .detach();
         } else {
-            for uid in uids {
+            let count = targets.len();
+            for (uid, _) in targets {
                 store.remove(&uid);
                 self.multi_selected.remove(&uid);
             }
+            self.batch_confirm = None;
             self.cache_version = u64::MAX;
+            let notice = format!(
+                "Deleted {count} object{} from the simulator",
+                if count == 1 { "" } else { "s" }
+            );
+            self.batch_notice = Some((notice.clone(), 1));
+            let _ = self
+                .workbench
+                .update(cx, |workbench, cx| workbench.toast(notice, 1, cx));
             cx.notify();
         }
     }
 
-    fn batch_restart(&mut self, cx: &mut gpui_kit::Context<Self>) {
+    fn batch_restart(&mut self, targets: BatchTargets, cx: &mut gpui_kit::Context<Self>) {
         let Some(cluster) = self.cluster(cx) else {
+            self.batch_notice = Some(("No cluster connected".into(), 2));
+            cx.notify();
             return;
         };
+        let store = cluster.store();
         let client = cluster.client();
-        let items: Vec<Resource> = self
-            .items
-            .iter()
-            .filter(|item| {
-                self.multi_selected.contains(&item.uid) && item.kind == "Deployment"
-            })
-            .cloned()
-            .collect();
-        let Some(client) = client else {
-            return;
-        };
         let weak = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            cx.background_executor()
-                .spawn(async move {
-                    let stamp = format!(
-                        "{}-{}",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0)
-                    );
-                    for item in items {
-                        let Some(api) = cairn_kube::api::api_for(item.kind) else {
-                            continue;
-                        };
-                        let path = format!(
-                            "{}/{}",
-                            api.path(item.namespace.as_deref()),
-                            item.name
-                        );
-                        let patch = serde_json::json!({
-                            "spec": { "template": { "metadata": { "annotations": {
-                                "kubectl.kubernetes.io/restartedAt": stamp
-                            } } } }
-                        });
-                        let _ = client.merge_patch(&path, &patch);
+        if let Some(client) = client {
+            self.batch_busy = true;
+            self.batch_confirm = None;
+            self.batch_notice = None;
+            cx.notify();
+            cx.spawn(async move |_, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let stamp = cairn_kube::object::rfc3339_now();
+                        let mut succeeded = 0usize;
+                        let mut failed = Vec::new();
+                        for (_, path) in targets {
+                            let patch = serde_json::json!({
+                                "spec": {"template": {"metadata": {"annotations": {
+                                    "kubectl.kubernetes.io/restartedAt": stamp
+                                }}}}
+                            });
+                            match client.merge_patch(&path, &patch) {
+                                Ok(_) => succeeded += 1,
+                                Err(error) => failed.push(format!("{path}: {error}")),
+                            }
+                        }
+                        (succeeded, failed)
+                    })
+                    .await;
+                let (succeeded, failed) = result;
+                let notice = batch_outcome("Restarted", succeeded, &failed);
+                let _ = weak.update(cx, |this, cx| {
+                    this.batch_busy = false;
+                    this.batch_notice = Some(notice.clone());
+                    this.cache_version = u64::MAX;
+                    let _ = this.workbench.update(cx, |workbench, cx| {
+                        workbench.toast(notice.0.clone(), notice.1, cx);
+                    });
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            let stamp = cairn_kube::object::rfc3339_now();
+            let mut succeeded = 0usize;
+            let mut failed = Vec::new();
+            for (uid, path) in targets {
+                let Some(resource) = store.get(&uid) else {
+                    failed.push(format!("{path}: no longer in the store"));
+                    continue;
+                };
+                let mut value = resource.raw.as_ref().clone();
+                if !set_restart_annotation(&mut value, &stamp) {
+                    failed.push(format!("{path}: has no pod template to restart"));
+                    continue;
+                }
+                match cairn_kube::object::Resource::parse(resource.kind, value) {
+                    Some(next) => {
+                        store.upsert(next);
+                        succeeded += 1;
                     }
-                })
-                .await;
-            let _ = weak.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+                    None => failed.push(format!("{path}: could not rebuild the object")),
+                }
+            }
+            self.batch_confirm = None;
+            self.cache_version = u64::MAX;
+            let notice = batch_outcome("Restarted", succeeded, &failed);
+            self.batch_notice = Some(notice.clone());
+            let _ = self
+                .workbench
+                .update(cx, |workbench, cx| workbench.toast(notice.0, notice.1, cx));
+            cx.notify();
+        }
     }
 
     fn columns_panel(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
@@ -708,6 +905,26 @@ impl ResourceListView {
     fn batch_bar(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let p = palette(cx);
         let count = self.multi_selected.len();
+        let current = self.selected_paths();
+        let delete_armed =
+            batch_confirmation_matches(self.batch_confirm.as_ref(), BatchAction::Delete, &current);
+        let restart_armed =
+            batch_confirmation_matches(self.batch_confirm.as_ref(), BatchAction::Restart, &current);
+        let busy = self.batch_busy;
+        let delete_label = if busy {
+            "Working…".to_string()
+        } else if delete_armed {
+            format!("Confirm delete {count}")
+        } else {
+            "Delete".to_string()
+        };
+        let restart_label = if busy {
+            "Working…".to_string()
+        } else if restart_armed {
+            format!("Confirm restart {count}")
+        } else {
+            "Restart".to_string()
+        };
         let weak_clear = cx.entity().downgrade();
         let weak_names = cx.entity().downgrade();
         let weak_uids = cx.entity().downgrade();
@@ -725,55 +942,74 @@ impl ResourceListView {
             .border_color(p.accent.opacity(0.35))
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(11.0))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(p.text)
                     .child(format!("{count} selected")),
             )
-            .child(div().flex_1())
+            .when_some(self.batch_notice.clone(), |el, (text, level)| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(10.0))
+                        .text_color(if level >= 2 { p.danger } else { p.success })
+                        .child(text),
+                )
+            })
+            .when(self.batch_notice.is_none(), |el| el.child(div().flex_1()))
             .child(
                 div()
                     .id("batch-delete")
+                    .flex_shrink_0()
                     .px(px(8.0))
                     .h(px(22.0))
                     .flex()
                     .items_center()
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(p.danger.opacity(0.5))
+                    .border_color(p.danger.opacity(if delete_armed { 0.9 } else { 0.5 }))
+                    .when(delete_armed, |el| el.bg(p.danger.opacity(0.16)))
                     .cursor_pointer()
                     .hover(|style| style.bg(p.hover))
                     .text_size(px(10.5))
                     .text_color(p.danger)
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let _ = weak_delete.update(cx, |this, cx| this.batch_delete(cx));
+                        let _ = weak_delete
+                            .update(cx, |this, cx| this.confirm_batch(BatchAction::Delete, cx));
                     })
-                    .child("Delete"),
+                    .child(delete_label),
             )
             .when(self.kind == "Deployment", |el| {
                 el.child(
                     div()
                         .id("batch-restart")
+                        .flex_shrink_0()
                         .px(px(8.0))
                         .h(px(22.0))
                         .flex()
                         .items_center()
                         .rounded(px(4.0))
                         .border_1()
-                        .border_color(p.border)
+                        .border_color(if restart_armed { p.danger.opacity(0.9) } else { p.border })
+                        .when(restart_armed, |el| el.bg(p.danger.opacity(0.16)))
                         .cursor_pointer()
                         .hover(|style| style.bg(p.hover))
                         .text_size(px(10.5))
-                        .text_color(p.text_muted)
+                        .text_color(if restart_armed { p.danger } else { p.text_muted })
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let _ = weak_restart.update(cx, |this, cx| this.batch_restart(cx));
+                            let _ = weak_restart
+                                .update(cx, |this, cx| this.confirm_batch(BatchAction::Restart, cx));
                         })
-                        .child("Restart"),
+                        .child(restart_label),
                 )
             })
             .child(
                 div()
                     .id("batch-copy-names")
+                    .flex_shrink_0()
                     .px(px(8.0))
                     .h(px(22.0))
                     .flex()
@@ -793,6 +1029,7 @@ impl ResourceListView {
             .child(
                 div()
                     .id("batch-copy-uids")
+                    .flex_shrink_0()
                     .px(px(8.0))
                     .h(px(22.0))
                     .flex()
@@ -812,6 +1049,7 @@ impl ResourceListView {
             .child(
                 div()
                     .id("batch-clear")
+                    .flex_shrink_0()
                     .px(px(8.0))
                     .h(px(22.0))
                     .flex()
@@ -909,8 +1147,7 @@ impl ResourceListView {
                     .text_color(p.danger)
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = weak_delete.update(cx, |this, cx| {
-                            this.context_menu = None;
-                            this.batch_delete(cx);
+                            this.arm_batch(BatchAction::Delete, cx);
                         });
                     })
                     .child("Delete selected"),
@@ -930,8 +1167,7 @@ impl ResourceListView {
                         .text_color(p.text)
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             let _ = weak_restart.update(cx, |this, cx| {
-                                this.context_menu = None;
-                                this.batch_restart(cx);
+                                this.arm_batch(BatchAction::Restart, cx);
                             });
                         })
                         .child("Restart selected"),
@@ -1349,4 +1585,66 @@ impl Render for ResourceListView {
 
 fn kind_api(kind: &str) -> &'static str {
     cairn_kube::kind_info(kind).map(|k| k.api).unwrap_or("v1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BatchAction, batch_confirmation_matches, batch_outcome, set_restart_annotation,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn a_batch_confirmation_is_bound_to_action_and_exact_selection() {
+        let targets = vec![
+            ("uid-a".to_string(), "/api/v1/pods/a".to_string()),
+            ("uid-b".to_string(), "/api/v1/pods/b".to_string()),
+        ];
+        let armed = Some((BatchAction::Delete, targets.clone()));
+        assert!(batch_confirmation_matches(
+            armed.as_ref(),
+            BatchAction::Delete,
+            &targets
+        ));
+        assert!(!batch_confirmation_matches(
+            armed.as_ref(),
+            BatchAction::Restart,
+            &targets
+        ));
+        let fewer = vec![targets[0].clone()];
+        assert!(!batch_confirmation_matches(
+            armed.as_ref(),
+            BatchAction::Delete,
+            &fewer
+        ));
+        assert!(!batch_confirmation_matches(
+            None,
+            BatchAction::Delete,
+            &targets
+        ));
+    }
+
+    #[test]
+    fn batch_outcomes_report_failures_instead_of_swallowing_them() {
+        let (message, level) = batch_outcome("Deleted", 2, &[]);
+        assert_eq!((message.as_str(), level), ("Deleted 2 objects", 1));
+        let (message, level) =
+            batch_outcome("Deleted", 1, &["/api/v1/pods/a: forbidden".into()]);
+        assert_eq!(level, 2);
+        assert!(message.contains("1 failed"));
+        assert!(message.contains("forbidden"));
+    }
+
+    #[test]
+    fn restart_annotation_is_added_even_when_annotations_were_missing() {
+        let mut deployment = json!({"spec": {"template": {"metadata": {}}}});
+        assert!(set_restart_annotation(&mut deployment, "2026-12-17T00:00:00Z"));
+        assert_eq!(
+            deployment["spec"]["template"]["metadata"]["annotations"]
+                ["kubectl.kubernetes.io/restartedAt"],
+            "2026-12-17T00:00:00Z"
+        );
+        let mut pod = json!({"spec": {"containers": []}});
+        assert!(!set_restart_annotation(&mut pod, "2026-12-17T00:00:00Z"));
+    }
 }
