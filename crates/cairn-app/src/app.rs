@@ -544,7 +544,7 @@ impl Cairn {
                         .map(cairn_kube::ClusterSource::from_context)
                 };
                 if let Some(source) = source {
-                    view.open_session(source, window, cx);
+                    view.open_session(source, cx);
                     // Optional pane in the *new* session, so a screenshot can
                     // prove that switching carries each session's own tabs.
                     if let Ok(spec) = std::env::var("CAIRN_EXTRA_PANE") {
@@ -751,6 +751,12 @@ impl Cairn {
             forward_auto_start: seed_auto_start,
         };
         let view = views::create(&kind, seed, weak, self.workspace.ctx.clone(), window, cx);
+        self.push_tab(kind, view, cx);
+    }
+
+    /// Add an already-built pane as a tab and retire it with the workspace.
+    fn push_tab(&mut self, kind: TabKind, view: gpui_kit::AnyView, cx: &mut Context<Self>) {
+        let key = kind.key();
         self.counter += 1;
         let id = format!("pane-{}-{}", self.counter, key.replace(':', "-"));
         let fiber = mount_pane(&self.workspace, &id);
@@ -766,6 +772,20 @@ impl Cairn {
         });
         self.workspace.active = Some(id);
         cx.notify();
+    }
+
+    /// A session that has never shown a pane lands on the cluster overview
+    /// instead of an empty workbench. A session with remembered tabs is left
+    /// exactly where the operator left it.
+    fn ensure_default_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace.tabs.is_empty() {
+            return;
+        }
+        crate::startup::note("open pane overview (default for empty session)");
+        self.section = Section::Cluster;
+        let weak = cx.entity().downgrade();
+        let view = views::overview(weak, self.workspace.ctx.clone(), cx);
+        self.push_tab(TabKind::Overview, view, cx);
     }
 
     pub fn close(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -839,6 +859,7 @@ impl Cairn {
         self.section = self.sessions[index].section;
         self.active_session = index;
         self.menu = Menu::None;
+        self.ensure_default_tab(cx);
         cx.notify();
     }
 
@@ -857,12 +878,7 @@ impl Cairn {
     }
 
     /// Open a cluster in its own session, next to whatever is already open.
-    fn open_session(
-        &mut self,
-        source: cairn_kube::ClusterSource,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_session(&mut self, source: cairn_kube::ClusterSource, cx: &mut Context<Self>) {
         let title = self.unique_session_title(&source.label(), false);
         let workspace = Workspace::new(source);
         self.sessions.push(SessionSlot {
@@ -877,9 +893,6 @@ impl Cairn {
         });
         let index = self.sessions.len() - 1;
         self.switch_session(index, cx);
-        if self.workspace.tabs.is_empty() {
-            self.open(TabKind::Overview, window, cx);
-        }
         cx.notify();
     }
 
@@ -941,6 +954,9 @@ impl Cairn {
         self.workspace.set_cluster_source(source);
         let title = self.unique_session_title(&label, true);
         self.sessions[self.active_session].title = title;
+        // Reconnecting a session that has never shown a pane lands on the
+        // overview; a session with open tabs keeps its remembered page.
+        self.ensure_default_tab(cx);
         // The connection is started on a worker, so the handle exists before it
         // knows anything. Report what it is doing right now rather than
         // claiming success the first request has not earned yet.
@@ -2543,7 +2559,7 @@ impl Cairn {
     fn open_session_by_name(
         &mut self,
         name: String,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let source = if name.eq_ignore_ascii_case("demo") {
@@ -2555,7 +2571,7 @@ impl Cairn {
                 .map(|context| cairn_kube::ClusterSource::from_context(&context))
         };
         match source {
-            Some(source) => self.open_session(source, window, cx),
+            Some(source) => self.open_session(source, cx),
             None => self.toast(format!("context {name} is no longer available"), 2, cx),
         }
     }
