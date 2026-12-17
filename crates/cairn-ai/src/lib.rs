@@ -587,6 +587,17 @@ impl AiConfig {
     }
 }
 
+/// Host-captured identity of the cluster state a proposal was created against.
+/// The model output cannot set it: `ActionProposal::binding` is skipped by serde
+/// and filled by the host when the proposal first becomes visible.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionBinding {
+    pub cluster: String,
+    pub uid: String,
+    #[serde(default)]
+    pub resource_version: Option<String>,
+}
+
 /// A mutation the assistant proposes. The component never executes it: the
 /// host validates the target against the store and asks the operator first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -600,6 +611,10 @@ pub struct ActionProposal {
     pub replicas: Option<i32>,
     #[serde(default)]
     pub reason: String,
+    /// Filled by the host when the proposal first becomes visible; never read
+    /// from model JSON, so the model cannot choose its own target identity.
+    #[serde(skip)]
+    pub binding: Option<ActionBinding>,
 }
 
 impl ActionProposal {
@@ -1104,6 +1119,26 @@ impl AiHandle {
         Ok(())
     }
 
+    /// Attach the host-captured cluster/UID/resourceVersion binding the first
+    /// time a proposal is observed. An already-bound proposal is never rebound,
+    /// so switching clusters cannot redirect an existing confirmation card.
+    pub fn bind_action(&self, message_id: u64, binding: ActionBinding) -> bool {
+        let mut state = self.0.state.lock();
+        let Some(message) = state.messages.iter_mut().find(|m| m.id == message_id) else {
+            return false;
+        };
+        let Some(action) = message.action.as_mut() else {
+            return false;
+        };
+        if action.binding.is_some() {
+            return false;
+        }
+        action.binding = Some(binding);
+        drop(state);
+        self.bump();
+        true
+    }
+
     pub fn mark_applied(&self, message_id: u64) {
         let mut state = self.0.state.lock();
         if let Some(message) = state.messages.iter_mut().find(|m| m.id == message_id) {
@@ -1528,6 +1563,13 @@ mod tests {
             let text = format!("```cairn-action\n{bad}\n```");
             assert!(ActionProposal::parse(&text).is_none());
         }
+    }
+
+    #[test]
+    fn model_output_cannot_forge_the_host_binding() {
+        let text = "```cairn-action\n{\"action\":\"delete\",\"resource\":\"Pod\",\"namespace\":\"payments\",\"name\":\"api-7\",\"binding\":{\"cluster\":\"forged\",\"uid\":\"forged\",\"resource_version\":\"1\"}}\n```";
+        let action = ActionProposal::parse(text).expect("action");
+        assert!(action.binding.is_none());
     }
 
     #[test]

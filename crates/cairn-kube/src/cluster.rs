@@ -27,6 +27,20 @@ pub struct ClusterInfo {
 }
 
 impl ClusterInfo {
+    /// Stable identity for state that must not cross cluster boundaries
+    /// (for example a confirmed AI action proposal). Includes the transport
+    /// provider, kubeconfig context id, server, user and kubeconfig path.
+    pub fn identity(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}",
+            self.provider,
+            self.id,
+            self.server,
+            self.user,
+            self.kubeconfig.as_deref().unwrap_or("")
+        )
+    }
+
     pub fn demo() -> ClusterInfo {
         ClusterInfo {
             id: "cairn-demo".into(),
