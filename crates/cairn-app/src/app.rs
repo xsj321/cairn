@@ -652,7 +652,7 @@ impl Cairn {
         // toggles the Copilot-style right column instead of replacing the
         // operator's current tab.
         if let TabKind::ExtensionPanel { renderer, .. } = &kind {
-            if renderer == "cairn.chat" {
+            if renderer_opens_chat_dock(renderer) {
                 self.ai_open = true;
                 cx.notify();
                 return;
@@ -1677,6 +1677,26 @@ pub(crate) fn panel_icon(name: &str) -> IconName {
     }
 }
 
+/// Whether a panel renderer is the host's right-hand chat dock rather than a
+/// regular tab. Any extension that declares `cairn.chat` gets the dock, so a
+/// pinned AI panel lands where the operator expects the assistant.
+fn renderer_opens_chat_dock(renderer: &str) -> bool {
+    renderer == "cairn.chat"
+}
+
+/// Resolve a pinned preference key (`extension/panel`) to the live manifest
+/// entry that should appear on the hotbar. Disabled extensions and stale keys
+/// are skipped instead of rendering a dead chip.
+fn find_pinned_panel<'a>(
+    key: &str,
+    panels: &'a [cairn_ext::PanelEntry],
+) -> Option<&'a cairn_ext::PanelEntry> {
+    let (extension, panel_id) = key.split_once('/')?;
+    panels
+        .iter()
+        .find(|p| p.enabled && p.extension == extension && p.panel.id == panel_id)
+}
+
 /// Give a session a title that is unique among the ones already open. Two
 /// connections to the same context must be distinguishable in the hotbar.
 fn dedupe_session_title(existing: &[String], base: &str) -> String {
@@ -1881,6 +1901,7 @@ impl Render for Cairn {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
+                            .child(self.session_bar(cx))
                             .child(self.tabstrip(cx))
                             .child(
                                 div()
@@ -2170,21 +2191,37 @@ impl Cairn {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(26.0))
+                    // A muted single-colour bot glyph was easy to miss among
+                    // the other header buttons. A gradient sparkle pill is
+                    // unmistakable in both the idle and open states.
+                    .w(px(34.0))
                     .h(px(26.0))
-                    .rounded(px(5.0))
-                    .when(self.ai_open, |el| el.bg(p.accent_soft))
+                    .gap(px(3.0))
+                    .rounded(px(13.0))
+                    .bg(gpui_kit::linear_gradient(
+                        135.0,
+                        gpui_kit::linear_color_stop(gpui_kit::Rgba::from(gpui_kit::rgb(0x4c8dff)), 0.0),
+                        gpui_kit::linear_color_stop(gpui_kit::Rgba::from(gpui_kit::rgb(0xa371f7)), 1.0),
+                    ))
+                    .when(self.ai_open, |el| el.border_1().border_color(p.accent))
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
+                    .hover(|s| s.opacity(0.9))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| this.toggle_ai(cx)),
                     )
                     .child(icon(
-                        IconName::Bot,
+                        IconName::Sparkles,
                         14.0,
-                        if self.ai_open { p.accent } else { p.text_muted },
-                    )),
+                        gpui_kit::rgb(0xffffff),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(gpui_kit::rgb(0xffffff))
+                            .child("AI"),
+                    ),
             )
             .child(icon_button(
                 "palette-open",
@@ -2417,8 +2454,14 @@ impl Cairn {
             // is the containing block, so the menu drops from the button the
             // operator clicked instead of floating at a fixed offset.
             .top(px(34.0))
-            .when(self.menu == Menu::Namespace, |el| el.right(px(0.0)))
-            .when(self.menu != Menu::Namespace, |el| el.left(px(0.0)))
+            .when(
+                self.menu == Menu::Namespace || self.menu == Menu::AddSession,
+                |el| el.right(px(0.0)),
+            )
+            .when(
+                self.menu != Menu::Namespace && self.menu != Menu::AddSession,
+                |el| el.left(px(0.0)),
+            )
             .w(px(360.0))
             .rounded(px(8.0))
             .bg(p.elevated)
@@ -2958,6 +3001,207 @@ impl Cairn {
                 .child(menu)
                 .into_any_element(),
         )
+    }
+
+    /// The multi-cluster hotbar: one chip per live session plus the extension
+    /// panels pinned from the Extensions page. A chip is a whole context kept
+    /// alive, not a filter over one connection.
+    fn session_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let count = self.sessions.len();
+        let chips: Vec<AnyElement> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                let active = index == self.active_session;
+                let weak_switch = cx.entity().downgrade();
+                let weak_close = cx.entity().downgrade();
+                let title = slot.title.clone();
+                div()
+                    .id(SharedString::from(format!("session-{index}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(p.elevated))
+                    .hover(|style| style.bg(p.hover))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ =
+                            weak_switch.update(cx, |this, cx| this.switch_session(index, cx));
+                    })
+                    .child(dot(if active { p.success } else { p.text_faint }, 5.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(if active { p.text } else { p.text_muted })
+                            .child(title),
+                    )
+                    .when(count > 1, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("session-close-{index}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(3.0))
+                                .text_size(px(11.0))
+                                .text_color(p.text_faint)
+                                .hover(|style| {
+                                    style.bg(p.danger).text_color(gpui_kit::rgb(0x0b0e13))
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = weak_close
+                                        .update(cx, |this, cx| this.close_session(index, cx));
+                                })
+                                .child("×"),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        // Extension panels the operator pinned. They are destinations, not
+        // sessions: clicking one opens its tab in the active session, and a
+        // pinned entry whose extension is disabled simply does not render.
+        let pinned_keys = crate::prefs::pinned_panels();
+        let panels = self.workspace.panels();
+        let pinned: Vec<AnyElement> = pinned_keys
+            .iter()
+            .filter_map(|key| {
+                let entry = find_pinned_panel(key, &panels)?;
+                let title = entry.panel.title.clone();
+                let icon_name = panel_icon(&entry.panel.icon);
+                let extension = entry.extension.clone();
+                let panel = entry.panel.id.clone();
+                let renderer = entry.panel.renderer_id().to_string();
+                let key = key.clone();
+                let weak_close = cx.entity().downgrade();
+                Some(
+                    // The chip is a container without a handler: the title
+                    // area opens and the × unpins. Nesting both handlers made
+                    // the parent capture the click first, so × opened the tab
+                    // instead of removing it.
+                    div()
+                        .id(SharedString::from(format!("pinned-{key}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("open-{key}")))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .on_mouse_down(MouseButton::Left, cx.listener({
+                                    let extension = extension.clone();
+                                    let panel = panel.clone();
+                                    let title = title.clone();
+                                    let renderer = renderer.clone();
+                                    move |this, _, window, cx| {
+                                        this.open(
+                                            TabKind::ExtensionPanel {
+                                                extension: extension.clone(),
+                                                panel: panel.clone(),
+                                                title: title.clone(),
+                                                renderer: renderer.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(icon(icon_name, 11.0, p.cyan))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_muted)
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("unpin-{key}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(13.0))
+                                .h(px(13.0))
+                                .rounded(px(3.0))
+                                .text_size(px(10.0))
+                                .text_color(p.text_faint)
+                                .hover(|style| style.bg(p.danger).text_color(p.text))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = weak_close.update(cx, |this, cx| {
+                                        this.set_panel_pinned(&key, false, cx);
+                                    });
+                                })
+                                .child("×"),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect();
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(28.0))
+            .px(px(8.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.border_soft)
+            .children(chips)
+            .when(!pinned.is_empty(), |el| {
+                el.child(div().w(px(1.0)).h(px(14.0)).bg(p.border_soft).mx(px(3.0)))
+            })
+            .children(pinned)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        div()
+                            .id("session-add")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, cx.listener(
+                                |this, _, window, cx| {
+                                    let next = if this.menu == Menu::AddSession {
+                                        Menu::None
+                                    } else {
+                                        Menu::AddSession
+                                    };
+                                    if next == Menu::AddSession {
+                                        this.contexts = cairn_kube::kubeconfig::discover();
+                                    }
+                                    this.open_menu(next, window, cx);
+                                },
+                            ))
+                            .child(icon(IconName::Plus, 12.0, p.text_faint)),
+                    )
+                    .when(self.menu == Menu::AddSession, |el| {
+                        el.child(self.menu_overlay(cx))
+                    }),
+            )
     }
 
     fn tabstrip(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3570,7 +3814,10 @@ fn kind_color_for(kind: &TabKind, p: cairn_ui::Palette) -> gpui_kit::Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cairn, dedupe_session_title, palette_match_score};
+    use super::{
+        Cairn, dedupe_session_title, find_pinned_panel, palette_match_score,
+        renderer_opens_chat_dock,
+    };
     use cairn_ai::{ActionBinding, ActionProposal};
     use cairn_kube::ClusterInfo;
     use cairn_kube::object::Resource;
@@ -3682,6 +3929,45 @@ mod tests {
         assert!(Cairn::action_binding_problem(&action, &info, &resource)
             .unwrap()
             .contains("changed"));
+    }
+
+    fn panel_entry(extension: &str, panel: &str, enabled: bool) -> cairn_ext::PanelEntry {
+        cairn_ext::PanelEntry {
+            extension: extension.into(),
+            panel: cairn_ext::PanelSpec {
+                id: panel.into(),
+                title: panel.into(),
+                icon: "bot".into(),
+                renderer: "cairn.chat".into(),
+                view: String::new(),
+            },
+            enabled,
+        }
+    }
+
+    #[test]
+    fn a_pinned_key_resolves_only_to_an_enabled_manifest_panel() {
+        let panels = vec![
+            panel_entry("cairn.ai.assistant", "assistant", true),
+            panel_entry("acme.off", "board", false),
+        ];
+        let entry = find_pinned_panel("cairn.ai.assistant/assistant", &panels)
+            .expect("the AI assistant panel must resolve");
+        assert_eq!(entry.extension, "cairn.ai.assistant");
+        assert_eq!(entry.panel.title, "assistant");
+        assert!(
+            find_pinned_panel("acme.off/board", &panels).is_none(),
+            "a disabled extension must not appear on the hotbar"
+        );
+        assert!(find_pinned_panel("missing/panel", &panels).is_none());
+        assert!(find_pinned_panel("not-a-key", &panels).is_none());
+    }
+
+    #[test]
+    fn the_chat_renderer_opens_the_ai_dock() {
+        assert!(renderer_opens_chat_dock("cairn.chat"));
+        assert!(!renderer_opens_chat_dock("cairn.view"));
+        assert!(!renderer_opens_chat_dock("acme.custom"));
     }
 
 }

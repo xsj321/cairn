@@ -149,6 +149,7 @@ impl Render for ExtensionsView {
                         let key = format!("{}/{}", manifest.name, panel.id);
                         let is_pinned = pinned.contains(&key);
                         let weak_pin = self.workbench.clone();
+                        let weak_self = cx.entity().downgrade();
                         let pin_key = key.clone();
                         let panel_title = panel.title.clone();
                         div()
@@ -164,22 +165,20 @@ impl Render for ExtensionsView {
                             .cursor_pointer()
                             .hover(|style| style.bg(p.hover))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let next = !is_pinned;
                                 let _ = weak_pin.update(cx, |this, cx| {
-                                    this.set_panel_pinned(&pin_key, !is_pinned, cx);
+                                    this.set_panel_pinned(&pin_key, next, cx);
                                     this.toast(
                                         format!(
                                             "{} {}",
                                             panel_title,
-                                            if is_pinned {
-                                                "removed from hotbar"
-                                            } else {
-                                                "pinned to hotbar"
-                                            }
+                                            if next { "pinned to hotbar" } else { "removed from hotbar" }
                                         ),
                                         1,
                                         cx,
                                     );
                                 });
+                                let _ = weak_self.update(cx, |_, cx| cx.notify());
                             })
                             .child(icon(panel_icon(&panel.icon), 11.0, p.cyan))
                             .child(
