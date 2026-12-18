@@ -87,7 +87,19 @@ jobs:
             (New-Object System.Text.UTF8Encoding($false))
           )
           & .\dist\Cairn.exe --version
-          if ($LASTEXITCODE -ne 0) { throw 'Cairn.exe --version failed' }
+          if ($LASTEXITCODE -ne 0) {
+            # A missing import makes the loader fail before main runs, so the
+            # process prints nothing. Report the exit code in hex (0xC0000135
+            # is STATUS_DLL_NOT_FOUND, 0xC0000139 STATUS_ENTRYPOINT_NOT_FOUND)
+            # and whether the deprecated ICU forwarder is present, to tell a
+            # loader failure apart from an ordinary crash.
+            $code = $LASTEXITCODE
+            $hex = '0x{0:X8}' -f ($code -band 0xFFFFFFFFL)
+            Write-Host "Cairn.exe --version exited with $code ($hex)"
+            Write-Host "icuuc.dll in System32: $(Test-Path (Join-Path $env:SystemRoot 'System32\icuuc.dll'))"
+            Write-Host "icu.dll in System32: $(Test-Path (Join-Path $env:SystemRoot 'System32\icu.dll'))"
+            throw "Cairn.exe --version failed (exit $code, $hex)"
+          }
 
       - name: Package the Windows distribution
         shell: pwsh
