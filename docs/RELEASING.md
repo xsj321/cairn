@@ -68,6 +68,25 @@ the runner.
 - Never hand out an artifact that exists only on this machine. If it is worth
   keeping, publish it; if it is not, delete it.
 
+## Nightly builds
+
+The `nightly` workflow (`.github/workflows/nightly.yml`) builds the Windows x64
+distribution every day at 03:00 Asia/Shanghai (19:00 UTC) from the latest
+`main`, and can also be dispatched by hand. It runs the release build on a
+hosted runner, stages the bundled AI runtime with
+`scripts/package-windows.ps1`, and publishes the portable zip, the installer
+and `SHA256SUMS.txt` as a **prerelease** under the moving `nightly` tag. Each
+run replaces the assets of that tag, so the tag always names the newest
+nightly; the previous assets are not kept. The notes record the commit the
+build came from, and the same files are kept as a workflow artifact for 14
+days.
+
+A nightly is built by CI alone and is not smoke-tested by a person. It is not a
+release: do not treat it as a stable version or point users at it instead of a
+numbered release. To check a change before it is merged, dispatch the workflow
+on the branch; to test packaging without waiting for 03:00, dispatch it by
+hand.
+
 ## Pruning `dist/release`
 
 After the versions to be removed are published:
