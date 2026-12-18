@@ -1,0 +1,165 @@
+name: nightly
+
+# Builds and publishes a nightly Windows x64 prerelease every day at 03:00
+# Asia/Shanghai (19:00 UTC on the previous calendar day). GitHub may delay a
+# scheduled run when the runners are busy; the workflow can also be dispatched
+# by hand to check a change without waiting for the schedule.
+on:
+  schedule:
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nightly-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: nightly-cargo-
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            throw 'ISCC.exe was not installed'
+          }
+          Write-Host "ISCC: $iscc"
+
+      - name: Build the Windows release
+        shell: pwsh
+        run: |
+          # The checked-in build-release.ps1 targets a local MinGW toolchain and
+          # a fixed fxc path. On the hosted runner the pinned stable MSVC
+          # toolchain and the Windows SDK already provide both.
+          $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '4'
+          $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = '3'
+          cargo build --release --locked -p cairn-app -j 4
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+          $exe = 'target\release\cairn-app.exe'
+          if (-not (Test-Path $exe)) { throw 'cairn-app.exe was not produced' }
+          New-Item -ItemType Directory -Force -Path dist\extensions | Out-Null
+          Copy-Item $exe dist\Cairn.exe -Force
+          Copy-Item extensions\*.json dist\extensions\ -Force
+          cargo build --release --locked --target wasm32-unknown-unknown `
+            --manifest-path examples\wasm-component\Cargo.toml --target-dir target\wasm-guest
+          if ($LASTEXITCODE -ne 0) { throw 'the WASM example did not build' }
+          $wasmDir = 'dist\extensions\acme.wasm-hello'
+          New-Item -ItemType Directory -Force -Path $wasmDir | Out-Null
+          Copy-Item examples\wasm-component\manifest.json (Join-Path $wasmDir 'manifest.json') -Force
+          Copy-Item target\wasm-guest\wasm32-unknown-unknown\release\cairn_wasm_hello.wasm `
+            (Join-Path $wasmDir 'component.wasm') -Force
+          $pin = (Get-FileHash (Join-Path $wasmDir 'component.wasm') -Algorithm SHA256).Hash.ToLower()
+          $trust = @{ sha256 = @($pin) } | ConvertTo-Json
+          [System.IO.File]::WriteAllText(
+            (Join-Path $wasmDir '..\trust.json'),
+            $trust,
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          & .\dist\Cairn.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Cairn.exe --version failed' }
+
+      - name: Package the Windows distribution
+        shell: pwsh
+        run: |
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          & .\scripts\package-windows.ps1 -Version nightly -Iscc $iscc
+          if ($LASTEXITCODE -ne 0) { throw 'package-windows.ps1 failed' }
+
+      - name: Check the portable archive
+        shell: pwsh
+        run: |
+          $zip = 'dist\release\Cairn-nightly-windows-x64-portable.zip'
+          if (-not (Test-Path $zip)) { throw 'portable zip was not produced' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
+          try {
+            foreach ($entry in @(
+              'Cairn-nightly/Cairn.exe',
+              'Cairn-nightly/runtime/python/python.exe',
+              'Cairn-nightly/extensions/trust.json'
+            )) {
+              if (-not ($archive.Entries | Where-Object { $_.FullName -eq $entry })) {
+                throw "portable zip is missing $entry"
+              }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+      - name: Publish the nightly prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = 'nightly'
+          $short = $env:GITHUB_SHA.Substring(0, 7)
+          $title = "Cairn nightly ($short)"
+          $notes = @(
+            "Automated nightly build from ``$($env:GITHUB_SHA)`` on $($env:GITHUB_REF)."
+            ''
+            'This is a prerelease built by CI alone and is not manually verified.'
+            'Use it to try the latest ``main`` and report issues; for a stable build use a release.'
+            ''
+            'Assets: the Windows x64 installer, the portable zip, and their SHA-256 checksums.'
+          ) -join "`n"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
+          $existing = ($LASTEXITCODE -eq 0)
+          if ($existing) {
+            gh release edit $tag --repo $env:GITHUB_REPOSITORY --title $title --notes $notes --prerelease
+            if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+            gh release upload $tag --repo $env:GITHUB_REPOSITORY --clobber `
+              dist\release\Cairn-nightly-windows-x64-portable.zip `
+              dist\release\Cairn-nightly-windows-x64-setup.exe `
+              dist\release\SHA256SUMS.txt
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+          } else {
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --title $title --notes $notes --prerelease `
+              dist\release\Cairn-nightly-windows-x64-portable.zip `
+              dist\release\Cairn-nightly-windows-x64-setup.exe `
+              dist\release\SHA256SUMS.txt
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cairn-nightly-windows-x64
+          path: |
+            dist/release/Cairn-nightly-windows-x64-portable.zip
+            dist/release/Cairn-nightly-windows-x64-setup.exe
+            dist/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
