@@ -1697,6 +1697,13 @@ fn find_pinned_panel<'a>(
         .find(|p| p.enabled && p.extension == extension && p.panel.id == panel_id)
 }
 
+/// What the status bar shows as the version: the application version compiled
+/// into this build. The store's object revision counter is a repaint pump, not
+/// a version number, and must never be presented as one.
+fn app_version_label() -> String {
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Give a session a title that is unique among the ones already open. Two
 /// connections to the same context must be distinguishable in the hotbar.
 fn dedupe_session_title(existing: &[String], base: &str) -> String {
@@ -3631,7 +3638,7 @@ impl Cairn {
                     .child(format!("{active_fibers}/{fibers} fibers")),
             )
             .child(vdivider())
-            .child(div().font_family(FONT_MONO).child(format!("v{}", self.last_version)))
+            .child(div().font_family(FONT_MONO).child(app_version_label()))
     }
 
     fn palette(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3815,7 +3822,7 @@ fn kind_color_for(kind: &TabKind, p: cairn_ui::Palette) -> gpui_kit::Rgba {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cairn, dedupe_session_title, find_pinned_panel, palette_match_score,
+        Cairn, app_version_label, dedupe_session_title, find_pinned_panel, palette_match_score,
         renderer_opens_chat_dock,
     };
     use cairn_ai::{ActionBinding, ActionProposal};
@@ -3968,6 +3975,18 @@ mod tests {
         assert!(renderer_opens_chat_dock("cairn.chat"));
         assert!(!renderer_opens_chat_dock("cairn.view"));
         assert!(!renderer_opens_chat_dock("acme.custom"));
+    }
+
+    #[test]
+    fn the_statusbar_version_is_the_application_version() {
+        // The store's revision counter increments on every object update; it
+        // is not a release version and must not leak into the status bar.
+        assert_eq!(
+            app_version_label(),
+            format!("v{}", env!("CARGO_PKG_VERSION")),
+            "the status bar must show the compiled application version"
+        );
+        assert!(!app_version_label().is_empty());
     }
 
 }
