@@ -140,15 +140,28 @@ jobs:
           test -f "$APP/Contents/Resources/Cairn.icns"
           codesign -dv "$APP" 2>&1 | head -6
           du -sh "$APP"
+          # The DMG is the shipped artefact: verify its image data, then mount
+          # it read-only and confirm the drag-to-install layout at the volume
+          # root. The symlink must survive as a symlink (not dereferenced) or
+          # the user has nothing to drag Cairn.app onto.
+          DMG=$(ls dist/macos/Cairn-*-macos-arm64.dmg)
+          hdiutil verify "$DMG"
+          # Let hdiutil pick the mountpoint and report it via plist: detach
+          # removes it cleanly, with no temp directory left to clean up.
+          MOUNT=$(hdiutil attach -readonly -nobrowse -plist "$DMG" \
+            | xmllint --xpath 'string(//key[.="mount-point"]/following-sibling::string[1])' -)
+          test -d "$MOUNT/Cairn.app"
+          test -L "$MOUNT/Applications"
+          hdiutil detach "$MOUNT" >/dev/null
           # Written from inside the output directory so the checksum names the
           # file the user downloaded, not the build path.
-          (cd dist/macos && shasum -a 256 Cairn-*-macos-arm64.zip | tee SHA256SUMS-macos.txt)
+          (cd dist/macos && shasum -a 256 Cairn-*-macos-arm64.dmg | tee SHA256SUMS-macos.txt)
 
       - uses: actions/upload-artifact@v4
         with:
           name: cairn-macos-arm64
           path: |
-            dist/macos/Cairn-*-macos-arm64.zip
+            dist/macos/Cairn-*-macos-arm64.dmg
             dist/macos/SHA256SUMS-macos.txt
           if-no-files-found: error
           retention-days: 14
@@ -168,7 +181,7 @@ jobs:
           fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" \
-              dist/macos/Cairn-*-macos-arm64.zip dist/macos/SHA256SUMS-macos.txt --clobber
+              dist/macos/Cairn-*-macos-arm64.dmg dist/macos/SHA256SUMS-macos.txt --clobber
           else
             ARGS=(--title "Cairn ${RELEASE_TAG#v} (macOS arm64, unsigned)"
                   --notes-file .github/macos-release-notes.md)
@@ -176,6 +189,6 @@ jobs:
               ARGS+=(--prerelease)
             fi
             gh release create "$RELEASE_TAG" \
-              dist/macos/Cairn-*-macos-arm64.zip dist/macos/SHA256SUMS-macos.txt \
+              dist/macos/Cairn-*-macos-arm64.dmg dist/macos/SHA256SUMS-macos.txt \
               "${ARGS[@]}"
           fi

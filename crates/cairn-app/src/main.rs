@@ -12,8 +12,6 @@ mod startup;
 mod state;
 mod views;
 
-use gpui_kit::{Bounds, px, size};
-
 fn main() {
     // This binary stays a console-subsystem executable so `--version`,
     // `--diagnose` and `--help` keep working synchronously from a terminal.
@@ -64,41 +62,25 @@ fn main() {
         }
     }
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
-        .run(|cx| {
-            gpui_kit::init(cx);
-            cairn_ui::theme::init(cx);
-            // Scale the workbench for the display it opens on. The configured
-            // multiplier wins; zero means automatic, keyed to the logical height.
-            let auto = cx
-                .primary_display()
-                .map(|display| {
-                    cairn_ui::theme::auto_scale_for_height(f32::from(
-                        display.bounds().size.height,
-                    ))
-                })
-                .unwrap_or(1.0);
-            let configured = prefs::ui_scale();
-            cairn_ui::theme::set_ui_scale(if configured > 0.0 { configured } else { auto });
-
-            // Size to the display we actually have: an IDE that opens larger than
-            // the screen is an IDE whose status bar you never see.
-            // A fixed size is useful for documentation screenshots and for
-            // environments whose virtual screen is larger than the visible
-            // framebuffer: CAIRN_WINDOW=1200x760.
-            let requested = std::env::var("CAIRN_WINDOW").ok().and_then(|spec| {
-                let (w, h) = spec.split_once('x')?;
-                Some(size(px(w.parse::<f32>().ok()?), px(h.parse::<f32>().ok()?)))
-            });
-            let bounds = Bounds::centered(
-                None,
-                requested.unwrap_or(size(px(1440.0), px(880.0))),
-                cx,
-            );
-
-            startup::open_workbench(cx, bounds, requested);
-        });
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    // Follow the macOS convention: closing the last window leaves the process
+    // alive in the dock (GPUI's default QuitMode::Explicit on macOS), and
+    // clicking the icon again must bring the workbench back. GPUI calls this
+    // callback from applicationShouldHandleReopen: only when no windows are
+    // visible, so rebuild one using the same scale/bounds logic as launch. The
+    // guard avoids a duplicate if reopen races with a still-closing window.
+    // Registered on `Application` (not `App`) because run() consumes it — hence
+    // binding before run().
+    app.on_reopen(|cx| {
+        if crate::app::window_count(cx) == 0 {
+            startup::open_workbench_from_env(cx);
+        }
+    });
+    app.run(|cx| {
+        gpui_kit::init(cx);
+        cairn_ui::theme::init(cx);
+        startup::open_workbench_from_env(cx);
+    });
 }
 
 /// Hide the console Windows allocated for this console-subsystem process, then

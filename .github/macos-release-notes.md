@@ -11,13 +11,15 @@ with the Python payload and the DSH runtime inside it.
   bundle is signed locally on the runner — but not with an Apple Developer ID. Gatekeeper
   therefore blocks an ordinary double-click on first launch.
 - **Built by CI on a macOS 15 runner.** Compilation, packaging, ad-hoc signing, `codesign
-  --verify --deep --strict`, the icon, the runtime import and the zip all happen in the
-  workflow. It has not been launched on a physical Mac yet; the Windows build is the one exercised here.
+  --verify --deep --strict`, the icon, the runtime import, the drag-to-install DMG and its
+  `hdiutil verify` all happen in the workflow. It has not been launched on a physical Mac yet;
+  the Windows build is the one exercised here.
 
-### Opening it
+### Installing it
 
-Move `Cairn.app` to `/Applications`, then either right-click it and choose **Open**, or clear
-the quarantine flag once:
+Open the DMG and drag `Cairn.app` onto the **Applications** shortcut in the mounted window, then
+eject the image. Either right-click the installed app and choose **Open**, or clear the
+quarantine flag once:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Cairn.app
@@ -51,14 +53,16 @@ a broken download. Check the SHA-256 first, then use the command above.
 
 - `cargo build --release` completes on `macos-15` (arm64, macOS 15.8).
 - The packaging step writes `Info.plist`, embeds the icon, ad-hoc signs the bundle and runs
-  `codesign --verify --deep --strict` before zipping.
+  `codesign --verify --deep --strict` before building the DMG.
 - The workflow imports `deepseek_harness` from the bundled runtime and checks the extension
   directory and trust policy inside the finished bundle.
-- The SHA-256 of the uploaded zip is in `SHA256SUMS-macos.txt`.
+- The DMG is verified with `hdiutil verify`, then mounted read-only to confirm that `Cairn.app`
+  and the `/Applications` shortcut sit at the volume root.
+- The SHA-256 of the uploaded DMG is in `SHA256SUMS-macos.txt`.
 
 ### Downloads
 
 | file | what |
 |---|---|
-| `Cairn-0.1.5-macos-arm64.zip` | `Cairn.app`; unzip and move to `/Applications` |
+| `Cairn-0.1.5-macos-arm64.dmg` | drag-to-install image; open and drag `Cairn.app` to `/Applications` |
 | `SHA256SUMS-macos.txt` | checksum |

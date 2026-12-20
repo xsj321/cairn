@@ -8,6 +8,13 @@
 # not source.
 /dist/
 
+# The macOS packaging staging directory, created by .github/workflows/macos.yml
+# and scripts/package-macos.sh. It holds a copy of the bundled Python runtime
+# (~240 MB), a copy of extensions/ and the compiled WASM component, then feeds
+# them into Cairn.app. Every file here is a copy of a tracked source or a
+# downloaded dependency, so it must never be committed.
+/build/
+
 # ---- Local / machine-specific ----------------------------------------------
 # Agent workspace: session memory, audit logs, absolute paths on this machine.
 /.workbuddy/

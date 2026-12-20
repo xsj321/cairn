@@ -166,6 +166,13 @@ pub fn brand_icon(size: f32) -> AnyElement {
         .into_any_element()
 }
 
+/// Number of workbench windows currently open. The reopen callback uses this
+/// to avoid stacking a second window when macOS asks us to reopen while one is
+/// already visible (the platform callback can fire on plain dock activation).
+pub fn window_count(cx: &App) -> usize {
+    cx.windows().len()
+}
+
 fn ai_dock_width(viewport: f32) -> f32 {
     if viewport < 1180.0 { 340.0 } else { 420.0 }
 }
@@ -2002,7 +2009,13 @@ impl Cairn {
             .items_center()
             .h(px(TOPBAR_HEIGHT))
             .flex_shrink_0()
-            .px(px(12.0))
+            // AppKit always draws the traffic lights in the top-left, even
+            // when the titlebar is transparent, and GPUI exposes no API to
+            // hide them. On macOS start the brand mark past their standard
+            // width; on other platforms the native chrome is already gone
+            // and the usual inset is enough.
+            .pl(px(if cfg!(target_os = "macos") { 76.0 } else { 12.0 }))
+            .pr(px(12.0))
             .gap(px(10.0))
             .bg(p.panel)
             .border_b_1()
@@ -2250,63 +2263,67 @@ impl Cairn {
                 p.text_muted,
                 cx.listener(|this, _, window, cx| this.open(TabKind::Settings, window, cx)),
             ))
-            // Custom window controls: the native titlebar is hidden so the
-            // header can share the app's own panel colour and border.
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .ml(px(4.0))
-                    .child(
-                        div()
-                            .id("win-min")
-                            .occlude()
-                            .window_control_area(WindowControlArea::Min)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(30.0))
-                            .h(px(26.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.hover))
-                            .on_click(|_, window, _| window.minimize_window())
-                            .child(icon(IconName::Minus, 13.0, p.text_muted)),
-                    )
-                    .child(
-                        div()
-                            .id("win-max")
-                            .occlude()
-                            .window_control_area(WindowControlArea::Max)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(30.0))
-                            .h(px(26.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.hover))
-                            .on_click(|_, window, _| window.zoom_window())
-                            .child(icon(IconName::Square, 12.0, p.text_muted)),
-                    )
-                    .child(
-                        div()
-                            .id("win-close")
-                            .occlude()
-                            .window_control_area(WindowControlArea::Close)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(30.0))
-                            .h(px(26.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.danger))
-                            .on_click(|_, window, _| window.remove_window())
-                            .child(icon(IconName::X, 14.0, p.text_muted)),
-                    ),
-            )
+            // Custom window controls: on Windows and Linux the native
+            // titlebar is hidden, so these are the only way to minimise,
+            // zoom and close. macOS already draws its traffic lights at the
+            // top-left, so a second set here would duplicate them.
+            .when(!cfg!(target_os = "macos"), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .ml(px(4.0))
+                        .child(
+                            div()
+                                .id("win-min")
+                                .occlude()
+                                .window_control_area(WindowControlArea::Min)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(30.0))
+                                .h(px(26.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .on_click(|_, window, _| window.minimize_window())
+                                .child(icon(IconName::Minus, 13.0, p.text_muted)),
+                        )
+                        .child(
+                            div()
+                                .id("win-max")
+                                .occlude()
+                                .window_control_area(WindowControlArea::Max)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(30.0))
+                                .h(px(26.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .on_click(|_, window, _| window.zoom_window())
+                                .child(icon(IconName::Square, 12.0, p.text_muted)),
+                        )
+                        .child(
+                            div()
+                                .id("win-close")
+                                .occlude()
+                                .window_control_area(WindowControlArea::Close)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(30.0))
+                                .h(px(26.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.danger))
+                                .on_click(|_, window, _| window.remove_window())
+                                .child(icon(IconName::X, 14.0, p.text_muted)),
+                        ),
+                )
+            })
     }
 
     /// Open a topbar menu with a clean search field focused. Switching menus
