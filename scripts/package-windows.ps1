@@ -103,8 +103,10 @@ try {
     }
 
     # Trim bytecode caches so the archive carries only what the runtime needs.
+    # Windows PowerShell 5.1 refuses to bind DirectoryInfo to Remove-Item's
+    # pipeline, so pass the explicit path for each cache directory.
     Get-ChildItem -Path $pyDir -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue |
-        Remove-Item -Recurse -Force
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
 
     $probe = @()
     Invoke-NativeChecked -What 'probing the staged runtime' -Command {
