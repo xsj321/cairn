@@ -87,6 +87,12 @@ numbered release. To check a change before it is merged, dispatch the workflow
 on the branch; to test packaging without waiting for 03:00, dispatch it by
 hand.
 
+The build step ends with `Cairn.exe --version`; if it fails, the workflow prints
+the exit code and whether `icuuc.dll` and `icu.dll` exist in `System32`. A
+non-zero exit with no output usually means the Windows loader rejected an
+import before `main` ran, which is how the missing `icuuc.dll` forwarder on the
+hosted runner showed up (see `vendor/gpui-pre-windows/README.md`).
+
 ## Pruning `dist/release`
 
 After the versions to be removed are published:

@@ -63,3 +63,13 @@ strip = true
 # avoid needing the SDK, and that choice shipped a window that could not open.
 debug-assertions = false
 overflow-checks = false
+
+# gpui-pre-windows 0.3.14 (the Windows backend pulled in by gpui-kit) called
+# `u_strlen` from `icuuc.dll` to measure one shell-link description. The import
+# is a load-time dependency on a deprecated forwarder DLL, so the release
+# executable failed to start on the GitHub-hosted windows-2025 runner. The
+# vendored copy measures the same NUL-terminated buffer in Rust instead; see
+# vendor/gpui-pre-windows/README.md. Drop this patch once upstream stops
+# importing icuuc.dll.
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
