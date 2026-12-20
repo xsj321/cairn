@@ -64,5 +64,5 @@ a broken download. Check the SHA-256 first, then use the command above.
 
 | file | what |
 |---|---|
-| `Cairn-0.1.5-macos-arm64.dmg` | drag-to-install image; open and drag `Cairn.app` to `/Applications` |
+| `Cairn-0.1.6-macos-arm64.dmg` | drag-to-install image; open and drag `Cairn.app` to `/Applications` |
 | `SHA256SUMS-macos.txt` | checksum |
