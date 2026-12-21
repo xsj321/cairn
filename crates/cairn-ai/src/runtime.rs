@@ -7,9 +7,15 @@
 //! `CAIRN_PYTHON` remains an explicit override for development; it is checked
 //! first, but the default path is always the bundled interpreter.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const SDK_VERSION: &str = "0.2.2rc2";
+/// Upper bound for the bundled-runtime version probe. A hung interpreter must
+/// not leave the assistant in "Starting" forever; past this deadline the
+/// runtime is reported as not ready.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn ai_root() -> PathBuf {
     // Per-user application data, never the install directory: the AI session
@@ -88,7 +94,7 @@ fn probe(python: &Path, label: &str) -> Option<Runtime> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let output = command.output().ok()?;
+    let output = output_with_timeout(command, PROBE_TIMEOUT)?;
     if !output.status.success() {
         return None;
     }
@@ -107,6 +113,47 @@ fn probe(python: &Path, label: &str) -> Option<Runtime> {
     })
 }
 
+/// Run a command to completion, or kill it once `timeout` has elapsed. A
+/// plain `Command::output()` waits forever on an interpreter that never exits.
+fn output_with_timeout(
+    mut command: std::process::Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_end(&mut stdout).ok()?;
+    }
+    if let Some(mut err) = child.stderr.take() {
+        err.read_to_end(&mut stderr).ok()?;
+    }
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +166,48 @@ mod tests {
             assert!(python.is_file());
             assert!(python.ends_with("python.exe") || python.ends_with("python"));
         }
+    }
+
+    #[test]
+    fn a_hung_probe_process_is_killed_at_the_deadline() {
+        let mut slow = if cfg!(windows) {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "ping -n 6 127.0.0.1 >nul"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("5");
+            command
+        };
+        slow.stdout(std::process::Stdio::piped());
+        slow.stderr(std::process::Stdio::piped());
+        let started = Instant::now();
+        assert!(
+            output_with_timeout(slow, Duration::from_millis(250)).is_none(),
+            "a probe that never exits must time out instead of waiting forever"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the deadline must bound the wait, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_quick_probe_process_returns_its_output() {
+        let mut quick = if cfg!(windows) {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "echo probe-ok"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("echo");
+            command.arg("probe-ok");
+            command
+        };
+        quick.stdout(std::process::Stdio::piped());
+        quick.stderr(std::process::Stdio::piped());
+        let output = output_with_timeout(quick, Duration::from_secs(10)).expect("output");
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("probe-ok"));
     }
 }

@@ -43,6 +43,10 @@ pub struct AssistantView {
     protocol: Protocol,
     protocol_menu_open: bool,
     settings_open: bool,
+    /// Whether the setup form has already been opened automatically for this
+    /// view. Lazy runtime initialization finishes after the first frame, so
+    /// `new` cannot know yet whether a key or runtime is missing.
+    settings_auto_opened: bool,
     armed: Option<u64>,
     /// Request id of the question currently rendered, so a new batch resets
     /// the option selections and custom inputs exactly once.
@@ -186,6 +190,7 @@ impl AssistantView {
             protocol,
             protocol_menu_open: false,
             settings_open,
+            settings_auto_opened: settings_open,
             armed: None,
             question_request: None,
             question_selected: Vec::new(),
@@ -1104,6 +1109,18 @@ impl Render for AssistantView {
                 .into_any_element();
         };
         let mut state = handle.state();
+        // First use of a lazy handle starts the runtime probe on a background
+        // thread and returns `Starting` immediately. Once the probe reports a
+        // missing runtime or key, reveal the setup form once so clicking the
+        // AI button always lands on something the operator can act on.
+        if !self.settings_open
+            && !self.settings_auto_opened
+            && matches!(state.phase, Phase::NeedsKey | Phase::NeedsRuntime)
+        {
+            self.settings_auto_opened = true;
+            self.open_settings(cx);
+            state = handle.state();
+        }
         // Bind each newly observed proposal to the cluster state that existed
         // when it was requested. The host captures UID and resourceVersion;
         // model JSON cannot supply them (ActionProposal.binding is skipped by

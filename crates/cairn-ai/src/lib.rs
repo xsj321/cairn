@@ -29,13 +29,12 @@ mod runtime;
 mod script;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use cairn_core::{Component, Key};
 use cairn_ext::{ExtensionManifest, ExtensionSpec};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -825,6 +824,20 @@ struct Inner {
     /// Lazy handles stay uninitialized until first use so creating a workspace
     /// does not spawn Python or a sidecar for an assistant nobody opened.
     initialized: AtomicBool,
+    /// Claimed by the first caller that schedules the runtime probe, so only
+    /// one background thread ever runs it.
+    init_started: AtomicBool,
+    /// Background thread running the probe for a lazy handle. `shutdown`
+    /// takes and joins it so unloading leaves no probe thread behind.
+    init_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Paired with `initialized` so blocking callers can wait for the probe
+    /// result without polling.
+    init_guard: Mutex<()>,
+    init_done: Condvar,
+    /// Test-only pause inside the probe, used to prove that the read-only
+    /// getters do not wait for a slow runtime probe.
+    #[cfg(test)]
+    init_delay_ms: AtomicU64,
 }
 
 /// The handle stored in `Context`. Clones share one DSH subprocess, exactly as
@@ -864,47 +877,41 @@ impl AiHandle {
             stopped: AtomicU64::new(0),
             bridge_generation: AtomicU64::new(0),
             initialized: AtomicBool::new(false),
+            init_started: AtomicBool::new(false),
+            init_thread: Mutex::new(None),
+            init_guard: Mutex::new(()),
+            init_done: Condvar::new(),
+            #[cfg(test)]
+            init_delay_ms: AtomicU64::new(0),
         }))
     }
 
+    /// Start the runtime probe on a background thread (once) and wait until
+    /// its result, including an optional bridge start, has been published.
+    /// Operations that need the final phase (`ask`, `configure`, `clear_key`,
+    /// and `AiHandle::new`) use this. The read-only getters start the same
+    /// probe without waiting for it.
     fn ensure_started(&self) {
-        if self.0.initialized.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let config = self.0.config.lock().clone();
-        let runtime = runtime::find_ready();
-        let key_present = config.key_present();
-        {
-            let mut state = self.0.state.lock();
-            state.model = config.model.clone();
-            state.provider = config.provider.clone();
-            state.base_url = config.base_url.clone();
-            state.key_present = key_present;
-            state.runtime_ready = runtime.is_some();
-            state.runtime = runtime.as_ref().map(|runtime| runtime.label.clone());
-            state.phase = if runtime.is_some() {
-                if key_present {
-                    Phase::Starting
-                } else {
-                    Phase::NeedsKey
-                }
-            } else {
-                // The runtime is part of the distribution. If it is absent,
-                // this is a broken build, not something the component can fix
-                // online.
-                Phase::NeedsRuntime
-            };
-        }
-        let start_bridge = runtime.is_some() && key_present;
-        *self.0.runtime.lock() = runtime;
-        self.bump();
-        if start_bridge {
-            self.start_bridge();
-        }
+        Inner::start_init(&self.0);
+        self.0.wait_initialized();
+    }
+
+    /// Test-only: give the runtime probe an artificial delay.
+    #[cfg(test)]
+    fn with_init_delay(delay: std::time::Duration) -> AiHandle {
+        let handle = AiHandle::lazy();
+        handle
+            .0
+            .init_delay_ms
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
+        handle
     }
 
     pub fn state(&self) -> AiState {
-        self.ensure_started();
+        // Kick the probe off if this is the first use, then report whatever
+        // is known right now. `state()` is called from the UI render path, so
+        // it must never wait for Python to answer.
+        Inner::start_init(&self.0);
         self.0.state.lock().clone()
     }
 
@@ -913,7 +920,7 @@ impl AiHandle {
     }
 
     pub fn config(&self) -> ConfigView {
-        self.ensure_started();
+        Inner::start_init(&self.0);
         let config = self.0.config.lock();
         ConfigView {
             protocol: config.protocol,
@@ -1209,6 +1216,13 @@ impl AiHandle {
             return;
         }
         self.stop_bridge();
+        // Join the probe thread before publishing the stopped state: the
+        // thread may be inside the Python probe or about to start the bridge,
+        // and unloading must leave neither a probe nor a sidecar behind.
+        if let Some(thread) = self.0.init_thread.lock().take() {
+            let _ = thread.join();
+        }
+        self.0.publish_initialized();
         let mut state = self.0.state.lock();
         state.phase = Phase::Stopped;
         state.error = None;
@@ -1250,6 +1264,58 @@ impl AiHandle {
     fn bump(&self) {
         self.0.revision.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// One-time lazy initialization: probe the bundled runtime, publish the
+/// resulting phase, and start the DSH bridge when a key is present.
+///
+/// Runs on the `cairn-ai-init` thread for lazy handles. `shutdown` joins that
+/// thread, so every exit path must publish `initialized` (or leave shutdown
+/// to wake the waiters after the join).
+fn run_init(inner: &Arc<Inner>) {
+    if inner.stopped.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    #[cfg(test)]
+    {
+        let delay = inner.init_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    }
+    let config = inner.config.lock().clone();
+    let runtime = runtime::find_ready();
+    if inner.stopped.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    let key_present = config.key_present();
+    {
+        let mut state = inner.state.lock();
+        state.model = config.model.clone();
+        state.provider = config.provider.clone();
+        state.base_url = config.base_url.clone();
+        state.key_present = key_present;
+        state.runtime_ready = runtime.is_some();
+        state.runtime = runtime.as_ref().map(|runtime| runtime.label.clone());
+        state.phase = if runtime.is_some() {
+            if key_present {
+                Phase::Starting
+            } else {
+                Phase::NeedsKey
+            }
+        } else {
+            // The runtime is part of the distribution. If it is absent, this
+            // is a broken build, not something the component can fix online.
+            Phase::NeedsRuntime
+        };
+    }
+    let start_bridge = runtime.is_some() && key_present;
+    *inner.runtime.lock() = runtime;
+    inner.revision.fetch_add(1, Ordering::SeqCst);
+    if start_bridge {
+        start_bridge_inner(inner);
+    }
+    inner.publish_initialized();
 }
 
 fn start_bridge_inner(inner: &Arc<Inner>) {
@@ -1358,6 +1424,49 @@ fn apply_final(
 }
 
 impl Inner {
+    /// Claim the one-time initialization and run it on a background thread.
+    /// The thread handle is stored before it can be joined by `shutdown`.
+    fn start_init(inner: &Arc<Inner>) {
+        if inner.stopped.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        let mut slot = inner.init_thread.lock();
+        if inner.init_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let shared = Arc::clone(inner);
+        match std::thread::Builder::new()
+            .name("cairn-ai-init".into())
+            .spawn(move || run_init(&shared))
+        {
+            Ok(handle) => *slot = Some(handle),
+            Err(_) => {
+                drop(slot);
+                // The OS refused a thread. Run the probe inline so the handle
+                // cannot stay in `Starting` forever.
+                run_init(inner);
+            }
+        }
+    }
+
+    /// Block until `run_init` has published its result. Only operations that
+    /// need the final phase call this; read-only getters never do.
+    fn wait_initialized(&self) {
+        if self.initialized.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut guard = self.init_guard.lock();
+        while !self.initialized.load(Ordering::SeqCst) {
+            self.init_done.wait(&mut guard);
+        }
+    }
+
+    fn publish_initialized(&self) {
+        self.initialized.store(true, Ordering::SeqCst);
+        let _guard = self.init_guard.lock();
+        self.init_done.notify_all();
+    }
+
     fn on_event(&self, event: BridgeEvent) {
         if self.stopped.load(Ordering::SeqCst) != 0 {
             return;
@@ -1614,6 +1723,28 @@ mod tests {
         assert!(!handle.0.initialized.load(std::sync::atomic::Ordering::SeqCst));
         assert!(handle.0.runtime.lock().is_none());
         assert!(handle.0.bridge.lock().is_none());
+    }
+
+    #[test]
+    fn read_only_getters_do_not_wait_for_a_slow_runtime_probe() {
+        use std::time::{Duration, Instant};
+        let handle = AiHandle::with_init_delay(Duration::from_millis(500));
+        let started = Instant::now();
+        let early = handle.state();
+        let _ = handle.config();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "state()/config() must return while the probe is still running; took {elapsed:?}"
+        );
+        assert_eq!(early.phase, Phase::Starting);
+        assert!(!handle.0.initialized.load(Ordering::SeqCst));
+        // Operations that need the final phase still wait for the probe.
+        handle.ensure_started();
+        assert!(handle.0.initialized.load(Ordering::SeqCst));
+        assert_ne!(handle.state().phase, Phase::Starting);
+        handle.shutdown();
+        assert_eq!(handle.state().phase, Phase::Stopped);
     }
 
     #[test]

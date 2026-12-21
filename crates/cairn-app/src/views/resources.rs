@@ -1359,14 +1359,14 @@ impl Render for ResourceListView {
         // second /scale_factor here — that used to drop columns on high-DPI
         // displays and to keep them dropped after the window was maximized.
         let viewport = window.viewport_size();
-        let ai_open = self
+        let ai_reserved = self
             .workbench
             .upgrade()
-            .map(|wb| wb.read(cx).ai_dock_visible())
-            .unwrap_or(false);
+            .map(|wb| wb.read(cx).ai_dock_reserved_width(f32::from(viewport.width)))
+            .unwrap_or(0.0);
         let available: f32 = f32::from(viewport.width)
             - (crate::app::rail_width() + cairn_ui::theme::SIDEBAR_WIDTH)
-            - if ai_open { 340.0 } else { 0.0 }
+            - ai_reserved
             - 8.0;
         let fitted_all = cairn_ui::widget::table::fitted_columns(&self.columns, &self.rows);
         let mut used = 0.0;

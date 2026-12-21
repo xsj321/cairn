@@ -148,10 +148,14 @@ pub fn rail_width() -> f32 {
 }
 
 impl Cairn {
-    /// Whether the AI dock is currently visible; used by panes to reserve its
-    /// width when fitting columns.
-    pub fn ai_dock_visible(&self) -> bool {
-        self.ai_open
+    /// Layout width the open AI drawer takes from the workbench at `viewport`
+    /// width. Zero while the drawer floats over the page instead of docking.
+    pub fn ai_dock_reserved_width(&self, viewport: f32) -> f32 {
+        if self.ai_open {
+            ai_drawer_metrics(viewport, self.sidebar_open, self.ai_width).reserved
+        } else {
+            0.0
+        }
     }
 }
 
@@ -173,38 +177,135 @@ pub fn window_count(cx: &App) -> usize {
     cx.windows().len()
 }
 
-fn ai_dock_width(viewport: f32) -> f32 {
-    if viewport < 1180.0 { 340.0 } else { 420.0 }
+/// Narrowest width the AI drawer can be dragged to.
+const AI_DRAWER_MIN_WIDTH: f32 = crate::prefs::MIN_AI_WIDTH;
+/// Widest width the AI drawer can be dragged to.
+const AI_DRAWER_MAX_WIDTH: f32 = 720.0;
+/// A docked drawer never squeezes the page below this width. Tables and
+/// overview cards need roughly this much room before their columns turn into
+/// clipped strips of characters.
+const AI_DOCKED_MAIN_MIN: f32 = 480.0;
+/// While floating over the page the drawer leaves at least this much of the
+/// page visible beside it, so it never reads as hiding the whole workbench.
+const AI_FLOATING_PEEK: f32 = 160.0;
+
+/// Where the AI drawer sits and how wide it is at the current window size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AiDrawerMetrics {
+    /// Effective width of the drawer in logical pixels.
+    width: f32,
+    /// Bounds a drag must stay inside at this window size.
+    min_width: f32,
+    max_width: f32,
+    /// True while the drawer is a column of the workbench row and the page
+    /// gives up layout width for it; false while it floats over the page.
+    docked: bool,
+    /// Width taken away from the main content. Zero while floating.
+    reserved: f32,
 }
 
-/// The AI dock's ceiling: keep 480 px for the table after the rail, sidebar
-/// and dock. The clamp keeps it usable on a narrow window.
-fn ai_max_width(viewport: f32, sidebar_open: bool) -> f32 {
+/// Fit the AI drawer into the workbench the way an editor fits its secondary
+/// side bar: while the window is wide enough the drawer docks and the page
+/// reflows next to it, shrinking only down to `AI_DOCKED_MAIN_MIN`. A narrower
+/// window cannot give the drawer 300 px and still leave a readable page, so
+/// the drawer floats above the right edge of the page instead and the page
+/// keeps its layout. In both modes the drawer spans the workbench body below
+/// the top bar and above the status bar and is resized by dragging its left
+/// edge.
+fn ai_drawer_metrics(viewport: f32, sidebar_open: bool, requested: f32) -> AiDrawerMetrics {
+    ai_drawer_metrics_for(
+        viewport,
+        cairn_ui::theme::ui_scale(),
+        rail_width(),
+        sidebar_open,
+        requested,
+    )
+}
+
+/// Side-effect-free form of `ai_drawer_metrics` with the rail width supplied
+/// by the caller, so tests do not depend on the operator's rail preference.
+/// `viewport` is GPUI's logical width; every dimension Cairn lays out through
+/// `px()` is multiplied by the UI scale, so the comparison happens in that
+/// scaled space (an effective viewport of `viewport / ui_scale`).
+fn ai_drawer_metrics_for(
+    viewport: f32,
+    ui_scale: f32,
+    rail: f32,
+    sidebar_open: bool,
+    requested: f32,
+) -> AiDrawerMetrics {
+    let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+        ui_scale
+    } else {
+        1.0
+    };
+    let viewport = viewport / scale;
     let sidebar = if sidebar_open {
         cairn_ui::theme::SIDEBAR_WIDTH
     } else {
         0.0
     };
-    (viewport - rail_width() - sidebar - 480.0).clamp(300.0, 720.0)
+    let body = (viewport - rail - sidebar).max(0.0);
+    let requested = if requested.is_finite() {
+        requested.clamp(AI_DRAWER_MIN_WIDTH, AI_DRAWER_MAX_WIDTH)
+    } else {
+        crate::prefs::DEFAULT_AI_WIDTH
+    };
+    let docked_max = (body - AI_DOCKED_MAIN_MIN).min(AI_DRAWER_MAX_WIDTH);
+    if docked_max >= AI_DRAWER_MIN_WIDTH {
+        let width = requested.min(docked_max);
+        return AiDrawerMetrics {
+            width,
+            min_width: AI_DRAWER_MIN_WIDTH,
+            max_width: docked_max,
+            docked: true,
+            reserved: width,
+        };
+    }
+    let min_width = AI_DRAWER_MIN_WIDTH.min((body - 48.0).max(48.0));
+    let max_width = (body - AI_FLOATING_PEEK).max(min_width).min(AI_DRAWER_MAX_WIDTH);
+    let width = requested.clamp(min_width.min(max_width), max_width);
+    AiDrawerMetrics {
+        width,
+        min_width,
+        max_width,
+        docked: false,
+        reserved: 0.0,
+    }
 }
 
-/// Width of the content area behind the drawer: viewport minus every fix
-/// chrome column. The drawer overlays this area and never squeezes it.
-fn content_area_width(viewport: f32, sidebar_open: bool, ai_open: bool) -> f32 {
+/// Width of the page behind the detail drawer: viewport minus the rail, the
+/// sidebar and a docked AI drawer. A floating AI drawer covers part of the
+/// page without changing this width.
+fn content_area_width(
+    viewport: f32,
+    sidebar_open: bool,
+    ai_open: bool,
+    ai_width: f32,
+) -> f32 {
     let sidebar = if sidebar_open {
         cairn_ui::theme::SIDEBAR_WIDTH
     } else {
         0.0
     };
-    let ai = if ai_open { ai_dock_width(viewport) } else { 0.0 };
+    let ai = if ai_open {
+        ai_drawer_metrics(viewport, sidebar_open, ai_width).reserved
+    } else {
+        0.0
+    };
     (viewport - rail_width() - sidebar - ai).max(320.0)
 }
 
-/// The drawer overlays the content area instead of taking layout width. It
+/// The detail drawer overlays the page instead of taking layout width. It
 /// defaults to half of that area and can be dragged all the way to its full
 /// width.
-fn drawer_width_limits(viewport: f32, sidebar_open: bool, ai_open: bool) -> (f32, f32) {
-    let parent = content_area_width(viewport, sidebar_open, ai_open);
+fn drawer_width_limits(
+    viewport: f32,
+    sidebar_open: bool,
+    ai_open: bool,
+    ai_width: f32,
+) -> (f32, f32) {
+    let parent = content_area_width(viewport, sidebar_open, ai_open, ai_width);
     (parent * 0.5, parent)
 }
 
@@ -995,9 +1096,14 @@ impl Cairn {
     ) -> AnyElement {
         let p = palette(cx);
         let viewport = f32::from(window.viewport_size().width);
-        let (min_width, max_width) =
-            drawer_width_limits(viewport, self.sidebar_open, self.ai_open);
-        let parent = content_area_width(viewport, self.sidebar_open, self.ai_open);
+        let (min_width, max_width) = drawer_width_limits(
+            viewport,
+            self.sidebar_open,
+            self.ai_open,
+            self.ai_width,
+        );
+        let parent =
+            content_area_width(viewport, self.sidebar_open, self.ai_open, self.ai_width);
         let default_width = parent * 0.5;
         let width = if self.detail_width <= 0.0 {
             default_width
@@ -1028,12 +1134,17 @@ impl Cairn {
                     // splitter while it is being dragged.
                     window.focus(&this.focus, cx);
                     let viewport = f32::from(window.viewport_size().width);
-                    let parent =
-                        content_area_width(viewport, this.sidebar_open, this.ai_open);
+                    let parent = content_area_width(
+                        viewport,
+                        this.sidebar_open,
+                        this.ai_open,
+                        this.ai_width,
+                    );
                     let (min_width, max_width) = drawer_width_limits(
                         viewport,
                         this.sidebar_open,
                         this.ai_open,
+                        this.ai_width,
                     );
                     let current = if this.detail_width <= 0.0 {
                         parent * 0.5
@@ -1068,6 +1179,7 @@ impl Cairn {
                         f32::from(window.viewport_size().width),
                         this.sidebar_open,
                         this.ai_open,
+                        this.ai_width,
                     );
                     let next = (start + delta).clamp(min, max);
                     if (next - this.detail_width).abs() > 0.5 {
@@ -1825,6 +1937,8 @@ impl Render for Cairn {
         let status = self.workspace.connection_status().unwrap_or_default();
         let ns_label = self.workspace.namespace_label();
         let ai_open = self.ai_open;
+        let viewport_width = f32::from(window.viewport_size().width);
+        let ai_metrics = ai_drawer_metrics(viewport_width, self.sidebar_open, self.ai_width);
         let toast = self
             .toast
             .clone()
@@ -1929,10 +2043,18 @@ impl Render for Cairn {
                                     .child(self.content(window, cx))
                                     .when_some(self.detail.clone(), |el, detail| {
                                         el.child(self.drawer(detail, window, cx))
+                                    })
+                                    // A floating AI drawer lives inside the
+                                    // content box, so it covers only the page
+                                    // below the session bar and tab strip.
+                                    .when(ai_open && !ai_metrics.docked, |el| {
+                                        el.child(self.ai_dock(window, cx))
                                     }),
                             ),
                     )
-                    .when(ai_open, |el| el.child(self.ai_dock(window, cx))),
+                    .when(ai_open && ai_metrics.docked, |el| {
+                        el.child(self.ai_dock(window, cx))
+                    }),
             )
                     .child(self.statusbar(cx))
                     // Absolute and last, so the cluster and namespace menus it
@@ -1945,7 +2067,13 @@ impl Render for Cairn {
                             .top(px(0.0))
                             .left(px(0.0))
                             .right(px(0.0))
-                            .child(self.topbar(info.as_ref(), &ns_label, status, cx)),
+                            .child(self.topbar(
+                                info.as_ref(),
+                                &ns_label,
+                                status,
+                                viewport_width,
+                                cx,
+                            )),
                     )
                     .when_some(self.tab_context_menu(cx), |el, menu| el.child(menu))
                     .when(self.palette_open, |el| el.child(self.palette(window, cx))),
@@ -1985,6 +2113,7 @@ impl Cairn {
         info: Option<&cairn_kube::ClusterInfo>,
         namespace_label: &str,
         status: cairn_kube::ConnectionStatus,
+        viewport: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = palette(cx);
@@ -1998,6 +2127,28 @@ impl Cairn {
         let display_name = alias.clone().unwrap_or_else(|| name.clone());
         let server = info.map(|i| i.server.clone()).unwrap_or_default();
         let namespace = namespace_label.to_string();
+        // The header has to fit every control without overlapping at narrow
+        // widths. Shed the least important pieces first: the server URL, then
+        // the brand wordmark, then the palette and settings buttons; the
+        // cluster, namespace and AI controls always stay reachable.
+        // Every header control is drawn through `px()`, which multiplies by the
+        // UI scale, so breakpoints compare against the effective width in
+        // those same units.
+        let ui_scale = cairn_ui::theme::ui_scale();
+        let logical_viewport = viewport / if ui_scale > 0.0 { ui_scale } else { 1.0 };
+        let show_server = logical_viewport >= 1080.0;
+        let brand_wordmark = logical_viewport >= 940.0;
+        let show_header_tools = logical_viewport >= 760.0;
+        let cluster_max_width = if logical_viewport < 1000.0 { 180.0 } else { 280.0 };
+        let namespace_max_width = if logical_viewport < 1000.0 {
+            120.0
+        } else if logical_viewport < 1120.0 {
+            160.0
+        } else if logical_viewport < 1280.0 {
+            240.0
+        } else {
+            360.0
+        };
 
         // The whole header is the drag surface; every interactive child below
         // occludes it so the OS hit test lands on the control instead of
@@ -2025,18 +2176,19 @@ impl Cairn {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .w(px(if self.sidebar_open {
+                    .flex_shrink_0()
+                    .when(brand_wordmark, |el| el.w(px(if self.sidebar_open {
                         SIDEBAR_WIDTH - 14.0
                     } else {
                         132.0
-                    }))
+                    })))
                     .child(brand_icon(22.0))
-                    .child(
+                    .when(brand_wordmark, |el| el.child(
                         div()
                             .text_size(px(13.5))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child("Cairn"),
-                    ),
+                    )),
             )
             .child(div().flex_1().min_w(px(8.0)))
             // Centre group: cluster, server, namespace. Aligned as one cluster
@@ -2060,7 +2212,8 @@ impl Cairn {
                             .items_center()
                             .gap(px(7.0))
                             .h(px(28.0))
-                            .max_w(px(280.0))
+                            .max_w(px(cluster_max_width))
+                            .min_w_0()
                             .px(px(9.0))
                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                 if this.cluster_hover != *hovered {
@@ -2163,6 +2316,7 @@ impl Cairn {
                     .text_size(px(10.5))
                     .font_family(FONT_MONO)
                     .text_color(p.text_faint)
+                    .when(!show_server, |el| el.hidden())
                     .child(server),
             )
             .child(
@@ -2178,6 +2332,7 @@ impl Cairn {
                             .gap(px(6.0))
                             .h(px(30.0))
                             .px(px(11.0))
+                            .min_w_0()
                             .rounded(px(7.0))
                             .bg(p.accent_soft)
                             .border_1()
@@ -2191,6 +2346,9 @@ impl Cairn {
                             .child(icon(IconName::Folder, 13.0, p.accent))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .max_w(px(namespace_max_width))
+                                    .truncate()
                                     .text_size(px(12.0))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(p.text)
@@ -2216,6 +2374,7 @@ impl Cairn {
                     // unmistakable in both the idle and open states.
                     .w(px(34.0))
                     .h(px(26.0))
+                    .flex_shrink_0()
                     .gap(px(3.0))
                     .rounded(px(13.0))
                     .bg(gpui_kit::linear_gradient(
@@ -2243,7 +2402,7 @@ impl Cairn {
                             .child("AI"),
                     ),
             )
-            .child(icon_button(
+            .when(show_header_tools, |el| el.child(icon_button(
                 "palette-open",
                 IconName::Search,
                 "Command palette",
@@ -2255,14 +2414,14 @@ impl Cairn {
                     this.focus_palette(window, cx);
                     cx.notify();
                 }),
-            ))
-            .child(icon_button(
+            )))
+            .when(show_header_tools, |el| el.child(icon_button(
                 "settings-open",
                 IconName::Settings,
                 "Settings",
                 p.text_muted,
                 cx.listener(|this, _, window, cx| this.open(TabKind::Settings, window, cx)),
-            ))
+            )))
             // Custom window controls: on Windows and Linux the native
             // titlebar is hidden, so these are the only way to minimise,
             // zoom and close. macOS already draws its traffic lights at the
@@ -3440,8 +3599,11 @@ impl Cairn {
             .when_some(overflow, |el, menu| el.child(menu))
     }
 
-    /// The Copilot-style right dock. It participates in the flex row, so the
-    /// main workbench shrinks instead of being covered.
+    /// The Copilot-style right drawer. While the window is wide enough it
+    /// docks as a column of the workbench row and the page reflows next to
+    /// it; on a narrow window it floats over the right edge of the page so
+    /// the page keeps a readable layout. Either way its left edge is a drag
+    /// handle and the width is remembered.
     fn ai_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.ai_view.is_none() {
             let weak = cx.entity().downgrade();
@@ -3450,10 +3612,12 @@ impl Cairn {
                 views::assistant::AssistantView::new(weak, core, cx)
             }));
         }
-        let width = self.ai_width.min(ai_max_width(
+        let metrics = ai_drawer_metrics(
             f32::from(window.viewport_size().width),
             self.sidebar_open,
-        ));
+            self.ai_width,
+        );
+        let width = metrics.width;
         let p = palette(cx);
         let view = self.ai_view.clone().expect("AI view created");
         let handle = div()
@@ -3469,8 +3633,18 @@ impl Cairn {
             .hover(|style| style.bg(p.accent_soft))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &gpui_kit::MouseDownEvent, _window, cx| {
-                    this.ai_drag = Some((f32::from(event.position.x), this.ai_width));
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    // Focus elsewhere so a text selection made by the same
+                    // press does not leave the OS selection popup over the
+                    // splitter while it is being dragged.
+                    window.focus(&this.focus, cx);
+                    let metrics = ai_drawer_metrics(
+                        f32::from(window.viewport_size().width),
+                        this.sidebar_open,
+                        this.ai_width,
+                    );
+                    this.ai_drag = Some((f32::from(event.position.x), metrics.width));
                     cx.notify();
                 }),
             )
@@ -3489,33 +3663,50 @@ impl Cairn {
                     let Some((origin, start)) = this.ai_drag else {
                         return;
                     };
+                    // Dragging the left edge right makes the drawer narrower,
+                    // so the delta is inverted.
                     let delta = origin - f32::from(event.event.position.x);
-                    let max = ai_max_width(
+                    let metrics = ai_drawer_metrics(
                         f32::from(window.viewport_size().width),
                         this.sidebar_open,
+                        this.ai_width,
                     );
-                    let next = (start + delta).clamp(crate::prefs::MIN_AI_WIDTH, max);
+                    let next = (start + delta).clamp(metrics.min_width, metrics.max_width);
                     if (next - this.ai_width).abs() > 0.5 {
                         this.ai_width = next;
+                        // Persist while dragging: the pointer is usually over
+                        // the drawer or content when released, so the handle
+                        // itself does not receive that mouse-up event.
+                        crate::prefs::set_ai_width(next);
                         cx.notify();
                     }
                 }),
             );
 
-        div()
+        let dock = div()
             .id("ai-dock")
-            .relative()
             .flex()
             .flex_col()
             .w(px(width))
             .h_full()
-            .flex_shrink_0()
             .min_h_0()
+            .bg(p.bg)
             .border_l_1()
             .border_color(p.border)
             .child(view)
-            .child(handle)
-            .into_any_element()
+            .child(handle);
+        if metrics.docked {
+            dock.relative().flex_shrink_0().into_any_element()
+        } else {
+            // Floating: painted above the page, anchored to the workbench
+            // body's right edge. The handle straddles its left border.
+            dock.absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .occlude()
+                .into_any_element()
+        }
     }
 
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3839,8 +4030,8 @@ fn kind_color_for(kind: &TabKind, p: cairn_ui::Palette) -> gpui_kit::Rgba {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cairn, app_version_label, dedupe_session_title, find_pinned_panel, palette_match_score,
-        renderer_opens_chat_dock,
+        Cairn, ai_drawer_metrics_for, app_version_label, dedupe_session_title, find_pinned_panel,
+        palette_match_score, renderer_opens_chat_dock,
     };
     use cairn_ai::{ActionBinding, ActionProposal};
     use cairn_kube::ClusterInfo;
@@ -4004,6 +4195,99 @@ mod tests {
             "the status bar must show the compiled application version"
         );
         assert!(!app_version_label().is_empty());
+    }
+
+    #[test]
+    fn ai_drawer_docks_while_the_page_keeps_a_readable_width() {
+        // 1707 logical px with rail (148) and sidebar (184) open leaves the
+        // page 1375 px: enough for the default 420 px drawer and a 955 px page.
+        let wide = ai_drawer_metrics_for(1707.0, 1.0, 148.0, true, 420.0);
+        assert!(wide.docked);
+        assert_eq!(wide.width, 420.0);
+        assert_eq!(wide.reserved, 420.0);
+        assert!(1707.0 - 148.0 - 184.0 - wide.reserved >= 480.0);
+
+        // A wider preference is capped so the page never drops below 480 px,
+        // which is exactly what used to collapse the content into slivers.
+        let capped = ai_drawer_metrics_for(1440.0, 1.0, 148.0, true, 720.0);
+        assert!(capped.docked);
+        assert_eq!(capped.width, 1440.0 - 148.0 - 184.0 - 480.0);
+        assert_eq!(capped.max_width, capped.width);
+        assert_eq!(capped.reserved, capped.max_width);
+        assert!(capped.max_width >= capped.min_width);
+    }
+
+    #[test]
+    fn ai_drawer_floats_instead_of_crushing_a_narrow_page() {
+        // 900 px with rail and sidebar open leaves 568 px: too little for a
+        // 300 px dock plus a 480 px page, so the drawer floats over the page
+        // and reserves no layout width.
+        let narrow = ai_drawer_metrics_for(900.0, 1.0, 148.0, true, 420.0);
+        assert!(!narrow.docked);
+        assert_eq!(narrow.reserved, 0.0);
+        assert_eq!(narrow.width, 568.0 - 160.0);
+        assert_eq!(narrow.max_width, 568.0 - 160.0);
+        assert_eq!(narrow.min_width, 300.0);
+
+        // With the sidebar collapsed 100 px more of the window belongs to the
+        // page, so the drawer docks again and caps itself at 372 px.
+        let without_sidebar = ai_drawer_metrics_for(1000.0, 1.0, 148.0, false, 420.0);
+        assert!(without_sidebar.docked);
+        assert_eq!(without_sidebar.width, 372.0);
+        assert_eq!(without_sidebar.reserved, 372.0);
+    }
+
+    #[test]
+    fn ai_drawer_width_stays_bounded_at_extreme_window_sizes() {
+        for viewport in [320.0f32, 480.0, 640.0, 900.0, 1130.0, 1707.0, 3840.0] {
+            for sidebar in [false, true] {
+                for requested in [0.0f32, 300.0, 420.0, 720.0, f32::NAN] {
+                    let metrics =
+                        ai_drawer_metrics_for(viewport, 1.0, 148.0, sidebar, requested);
+                    assert!(
+                        metrics.width.is_finite(),
+                        "viewport {viewport} sidebar {sidebar} requested {requested}"
+                    );
+                    assert!(
+                        metrics.width >= metrics.min_width - 0.01,
+                        "viewport {viewport} sidebar {sidebar} requested {requested}"
+                    );
+                    assert!(
+                        metrics.width <= metrics.max_width + 0.01,
+                        "viewport {viewport} sidebar {sidebar} requested {requested}"
+                    );
+                    assert!(metrics.min_width <= metrics.max_width + 0.01);
+                    assert!(metrics.max_width <= 720.0 + 0.01);
+                    if metrics.docked {
+                        assert_eq!(metrics.reserved, metrics.width);
+                    } else {
+                        assert_eq!(metrics.reserved, 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ai_drawer_accounts_for_the_ui_scale() {
+        // Component sizes are multiplied by the UI scale (1.333 on a 1440p
+        // display), so the drawer must measure the window in those units too.
+        // Maximized 1707 logical px behaves like 1280 unscaled px: it docks at
+        // the default 420 px and leaves the page 948 - 420 = 528 px.
+        let maximized = ai_drawer_metrics_for(1707.0, 1.333, 148.0, true, 420.0);
+        assert!(maximized.docked);
+        assert_eq!(maximized.width, 420.0);
+        assert_eq!(maximized.reserved, 420.0);
+        assert!(1707.0 / 1.333 - 148.0 - 184.0 - maximized.reserved >= 480.0);
+
+        // A 1130 px window behaves like 847 px unscaled: the page would fall
+        // to 115 px next to a 300 px dock, so the drawer floats instead and
+        // leaves 160 px of the page visible beside it.
+        let narrow = ai_drawer_metrics_for(1130.0, 1.333, 148.0, true, 420.0);
+        assert!(!narrow.docked);
+        assert_eq!(narrow.reserved, 0.0);
+        assert!((narrow.width - (1130.0 / 1.333 - 148.0 - 184.0 - 160.0)).abs() < 0.01);
+        assert!(narrow.width >= 300.0);
     }
 
 }

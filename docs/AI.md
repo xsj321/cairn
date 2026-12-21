@@ -124,9 +124,19 @@ Optional environment variables (they override the saved configuration):
 
 ## 3. How to use it
 
-1. Click the **AI icon** in the top bar (or Extend → AI Assistant). The AI panel docks on the
-   right side of the window and the main workbench narrows with flex layout rather than being
-   covered; the close button at its top right collapses it again.
+1. Click the **AI icon** in the top bar (or Extend → AI Assistant). The panel opens as a
+   resizable drawer on the right: drag its left edge to change the width (`300`–`720` logical
+   px, remembered across restarts), and click the same AI icon or the collapse button in the
+   panel header to close it. When the window is wide enough that the main workbench keeps at
+   least `480` px, the drawer docks beside the page in the flex layout and the page narrows to
+   fit; when it is narrower, the drawer floats over the right side instead, leaving `160` px of
+   the page visible and keeping the page's own layout intact. The top bar sheds the server
+   URL, brand wordmark and secondary tools in that order as the window gets narrower, so the
+   cluster, namespace and AI controls stay reachable. On first use the runtime probe runs in
+   the background, so the click returns immediately and the panel shows its starting state
+   until the probe reports whether a key or the bundled runtime is missing.
+   - On the slow path (a hung `python --version`) the probe is abandoned after 15 seconds and
+     the runtime is reported as not ready instead of leaving the panel in its starting state.
 2. Open a Pod / Deployment / any object in the resource list and the top of the panel shows
    `context: Pod payments/api-7f9c`; that object's YAML is sent with the question.
 3. **`@` references**: typing `@` in the input opens a cluster resource picker, and typing
