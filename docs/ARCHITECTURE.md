@@ -203,7 +203,14 @@ no longer scan every object on every repaint.
 Credentials are resolved once, before the first request, from whatever the kubeconfig declares:
 a client certificate (relative paths resolved against the kubeconfig's own directory), a bearer
 token, basic auth, an `auth-provider`'s stored token, or an `exec` plugin run as a child process
-with `KUBERNETES_EXEC_INFO` and a 20 s deadline. The plugin's token is cached with its
+with `KUBERNETES_EXEC_INFO` and a 60 s deadline (`CAIRN_EXEC_TIMEOUT_SECS` overrides it within
+5–600 s; a CLI started through a Scoop shim on Windows can need tens of seconds on a cold
+start or while refreshing an SSO session). A plugin stopped at its deadline gets up to two
+fresh attempts, because the first run usually warms the CLI's own caches; configuration
+errors, non-zero exits and missing binaries are reported at once. When the plugin is killed
+at the deadline, or when the connection closes while it is still running, the process is
+stopped and the plugin's stderr tail is kept in the message so a pending browser or SSO
+prompt is visible to the user. The plugin's token is cached with its
 `expirationTimestamp` and re-fetched when it expires or when the server answers 401, which is
 retried once. A 401 that survives the retry carries the mechanism that was used, so the next
 step is visible: the message says `credentials: exec plugin \`aws\``, not `HTTP 401`.

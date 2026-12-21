@@ -15,15 +15,77 @@
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::kubeconfig::ExecSpec;
 
 /// How long a credential plugin may take before it is killed. `aws sso login`
-/// and `kubelogin` can legitimately spend a few seconds on a token exchange;
-/// twenty is generous without letting a hung plugin own a thread for minutes.
-pub const TIMEOUT: Duration = Duration::from_secs(20);
+/// and `kubelogin` can legitimately spend a few seconds on a token exchange,
+/// but an AWS CLI started through a Scoop shim on Windows can take tens of
+/// seconds on a cold start or while it refreshes an SSO session. Sixty seconds
+/// leaves room for that without letting a hung plugin own a thread forever;
+/// `CAIRN_EXEC_TIMEOUT_SECS` moves the deadline for unusually slow setups.
+pub const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Environment variable that overrides the credential-plugin deadline.
+pub const TIMEOUT_ENV: &str = "CAIRN_EXEC_TIMEOUT_SECS";
+
+const MIN_TIMEOUT_SECS: u64 = 5;
+const MAX_TIMEOUT_SECS: u64 = 600;
+
+/// The budget for one plugin run: sixty seconds unless the environment names
+/// a whole number of seconds, clamped so a typo cannot disable the bound or
+/// turn a slow plugin into a minute-long one.
+pub fn timeout() -> Duration {
+    timeout_from(std::env::var(TIMEOUT_ENV).ok().as_deref())
+}
+
+fn timeout_from(raw: Option<&str>) -> Duration {
+    let Some(secs) = raw.and_then(|value| value.trim().parse::<u64>().ok()) else {
+        return TIMEOUT;
+    };
+    Duration::from_secs(secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS))
+}
+
+/// Why a plugin run ended without a usable credential.
+#[derive(Clone, Debug)]
+pub struct ExecError {
+    message: String,
+    timed_out: bool,
+    cancelled: bool,
+}
+
+impl ExecError {
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            timed_out: false,
+            cancelled: false,
+        }
+    }
+
+    /// The plugin was still running when its deadline passed and was stopped.
+    /// This is the one failure a fresh attempt can plausibly cure, because the
+    /// operating system has warmed the CLI's caches in the meantime.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
+    }
+
+    /// The connection was closed while the plugin was running, so the plugin
+    /// was stopped and the caller must not report a failure.
+    pub fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+}
+
+impl std::fmt::Display for ExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
 
 /// What a plugin returned. One of `token` or the certificate pair is set.
 #[derive(Clone, Debug, Default)]
@@ -47,23 +109,41 @@ impl ExecCredential {
 }
 
 /// Run the plugin and parse what it printed.
-pub fn run(spec: &ExecSpec) -> Result<ExecCredential, String> {
+pub fn run(spec: &ExecSpec) -> Result<ExecCredential, ExecError> {
+    run_with_budget(spec, timeout(), None)
+}
+
+/// Run the plugin with an explicit budget, and stop it promptly when `cancel`
+/// is raised. The connection worker passes its stop flag here so unloading or
+/// switching clusters does not leave an AWS CLI process running behind.
+pub fn run_with_budget(
+    spec: &ExecSpec,
+    budget: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<ExecCredential, ExecError> {
     if spec.command.trim().is_empty() {
-        return Err("the exec block names no command".into());
+        return Err(ExecError::failed("the exec block names no command"));
     }
     if spec
         .interactive_mode
         .eq_ignore_ascii_case("Always")
     {
-        return Err(format!(
+        return Err(ExecError::failed(format!(
             "exec plugin `{}` declares interactiveMode: Always and needs a terminal to prompt, \
              which Cairn cannot give it. Run `kubectl get nodes` once in a shell to complete the \
              login, then reconnect.",
             spec.command
-        ));
+        )));
     }
 
-    match run_program(spec, std::path::Path::new(&spec.command), &[], &[]) {
+    match run_program(
+        spec,
+        std::path::Path::new(&spec.command),
+        &[],
+        &[],
+        budget,
+        cancel,
+    ) {
         Ok(credential) => Ok(credential),
         Err(first) => {
             // Scoop's shims launch the versioned app through a `current`
@@ -73,17 +153,27 @@ pub fn run(spec: &ExecSpec) -> Result<ExecCredential, String> {
             // command works in a normal shell. Resolve the shim file's target
             // and run it directly; the normal path above stays unchanged when
             // the shim is healthy.
+            let first_message = first.to_string();
             #[cfg(windows)]
-            if scoop::is_shim_failure(&first) {
+            if scoop::is_shim_failure(&first_message) {
                 if let Some(target) = scoop::resolve(&spec.command) {
-                    return run_program(spec, &target.program, &target.args, &target.env)
-                        .map_err(|retry| {
-                            format!(
-                                "{first}; retrying the Scoop shim target `{}` directly also \
-                                 failed: {retry}",
-                                target.program.display()
-                            )
-                        });
+                    return run_program(
+                        spec,
+                        &target.program,
+                        &target.args,
+                        &target.env,
+                        budget,
+                        cancel,
+                    )
+                    .map_err(|retry| ExecError {
+                        message: format!(
+                            "{first_message}; retrying the Scoop shim target `{}` directly \
+                             also failed: {retry}",
+                            target.program.display()
+                        ),
+                        timed_out: retry.timed_out,
+                        cancelled: retry.cancelled,
+                    });
                 }
             }
             Err(first)
@@ -96,7 +186,9 @@ fn run_program(
     program: &std::path::Path,
     extra_args: &[String],
     extra_env: &[(String, String)],
-) -> Result<ExecCredential, String> {
+    budget: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<ExecCredential, ExecError> {
     let info = exec_info(spec);
     let mut command = Command::new(program);
     command
@@ -122,61 +214,150 @@ fn run_program(
     }
 
     let mut child = command.spawn().map_err(|error| {
-        format!(
+        ExecError::failed(format!(
             "cannot run exec plugin `{}`: {error}. Is the vendor CLI installed and on PATH?",
             spec.command
-        )
+        ))
     })?;
 
     let stdout = child.stdout.take().map(drain);
     let stderr = child.stderr.take().map(drain);
-    let status = wait_with_deadline(&mut child, &spec.command)?;
-    let stdout = stdout.and_then(|handle| handle.join().ok()).unwrap_or_default();
-    let stderr = stderr.and_then(|handle| handle.join().ok()).unwrap_or_default();
-
-    if !status.success() {
-        let detail = tail(&stderr);
-        return Err(format!(
-            "exec plugin `{}` exited with {}{}",
-            spec.command,
-            status
-                .code()
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "a signal".into()),
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
+    match wait_with_deadline(&mut child, &spec.command, budget, cancel) {
+        Wait::Exited(status) => {
+            let stdout = stdout.map(|pipe| pipe.finish(Duration::from_secs(2))).unwrap_or_default();
+            let stderr = stderr.map(|pipe| pipe.finish(Duration::from_secs(2))).unwrap_or_default();
+            if !status.success() {
+                let detail = tail(&stderr);
+                return Err(ExecError::failed(format!(
+                    "exec plugin `{}` exited with {}{}",
+                    spec.command,
+                    status
+                        .code()
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "a signal".into()),
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {detail}")
+                    }
+                )));
             }
-        ));
-    }
-
-    parse(&stdout).map_err(|error| format!("exec plugin `{}` {error}", spec.command))
-}
-
-fn drain<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = pipe.read_to_end(&mut buffer);
-        buffer
-    })
-}
-
-fn wait_with_deadline(child: &mut Child, command: &str) -> Result<std::process::ExitStatus, String> {
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(error) => return Err(format!("cannot wait for exec plugin `{command}`: {error}")),
+            parse(&stdout).map_err(|error| ExecError::failed(format!("exec plugin `{}` {error}", spec.command)))
         }
-        if Instant::now() >= deadline {
+        Wait::TimedOut => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!(
-                "exec plugin `{command}` did not answer within {} s and was stopped",
-                TIMEOUT.as_secs()
-            ));
+            // The killed CLI may have printed why it was waiting (an expired
+            // SSO session, a browser prompt) before we stopped it. Keep that
+            // tail so the status bar can say more than "did not answer".
+            let stderr = stderr.map(|pipe| pipe.finish(Duration::from_millis(250))).unwrap_or_default();
+            let _ = stdout.map(|pipe| pipe.finish(Duration::from_millis(50)));
+            let detail = tail(&stderr);
+            Err(ExecError {
+                message: format!(
+                    "exec plugin `{}` did not answer within {} and was stopped{}",
+                    spec.command,
+                    describe(budget),
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; the plugin had said: {detail}")
+                    }
+                ),
+                timed_out: true,
+                cancelled: false,
+            })
+        }
+        Wait::Cancelled => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(ExecError {
+                message: format!("exec plugin `{}` was stopped because the connection closed", spec.command),
+                timed_out: false,
+                cancelled: true,
+            })
+        }
+        Wait::Failed(message) => Err(ExecError::failed(message)),
+    }
+}
+
+fn describe(budget: Duration) -> String {
+    if budget.subsec_millis() == 0 {
+        format!("{} s", budget.as_secs())
+    } else {
+        format!("{} ms", budget.as_millis())
+    }
+}
+
+/// One pipe's reader. The captured bytes live in a shared buffer rather than in
+/// the join result: a grandchild that inherited the pipe can keep it open after
+/// the plugin itself exited, and waiting for EOF would then hang the caller
+/// (or throw away the token the plugin already printed).
+struct Capture {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    reader: thread::JoinHandle<()>,
+}
+
+impl Capture {
+    /// Take what has been captured, giving the reader `grace` to reach EOF.
+    fn finish(self, grace: Duration) -> Vec<u8> {
+        let deadline = Instant::now() + grace;
+        while !self.reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if self.reader.is_finished() {
+            let _ = self.reader.join();
+        }
+        self.bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+fn drain<R: Read + Send + 'static>(mut pipe: R) -> Capture {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let sink = bytes.clone();
+    let reader = thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend_from_slice(&chunk[..read]),
+            }
+        }
+    });
+    Capture { bytes, reader }
+}
+
+enum Wait {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+    Failed(String),
+}
+
+fn wait_with_deadline(
+    child: &mut Child,
+    command: &str,
+    budget: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Wait {
+    let deadline = Instant::now() + budget;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Wait::Exited(status),
+            Ok(None) => {}
+            Err(error) => return Wait::Failed(format!("cannot wait for exec plugin `{command}`: {error}")),
+        }
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Wait::Cancelled;
+        }
+        if Instant::now() >= deadline {
+            return Wait::TimedOut;
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -714,6 +895,7 @@ mod tests {
             ..Default::default()
         };
         let error = run(&spec).expect_err("refused");
+        let error = error.to_string();
         assert!(error.contains("interactiveMode: Always"), "{error}");
     }
 
@@ -725,6 +907,7 @@ mod tests {
             ..Default::default()
         };
         let error = run(&spec).expect_err("cannot spawn");
+        let error = error.to_string();
         assert!(error.contains("definitely-not-a-real-binary-cairn"), "{error}");
         assert!(error.contains("PATH"), "{error}");
     }
@@ -776,7 +959,85 @@ mod tests {
             ..Default::default()
         };
         let error = run(&spec).expect_err("failed");
+        let error = error.to_string();
         assert!(error.contains("exited with 3"), "{error}");
         assert!(error.contains("token refresh failed"), "{error}");
+    }
+
+    #[test]
+    fn the_deadline_defaults_to_sixty_seconds_and_follows_the_environment_within_bounds() {
+        assert_eq!(timeout_from(None), Duration::from_secs(60));
+        assert_eq!(timeout_from(Some("not-a-number")), Duration::from_secs(60));
+        assert_eq!(timeout_from(Some("45")), Duration::from_secs(45));
+        assert_eq!(timeout_from(Some(" 90 ")), Duration::from_secs(90));
+        assert_eq!(timeout_from(Some("0")), Duration::from_secs(MIN_TIMEOUT_SECS));
+        assert_eq!(timeout_from(Some("100000")), Duration::from_secs(MAX_TIMEOUT_SECS));
+    }
+
+    fn hanging_plugin() -> (String, Vec<String>) {
+        #[cfg(windows)]
+        {
+            let script = fixture(
+                "hang",
+                "@echo off\r\necho waiting for browser sign-in 1>&2\r\nping -n 30 127.0.0.1 >nul\r\n",
+            );
+            (
+                "cmd".into(),
+                vec!["/c".into(), script.to_string_lossy().into_owned()],
+            )
+        }
+        #[cfg(unix)]
+        {
+            (
+                "sh".into(),
+                vec![
+                    "-c".into(),
+                    "echo waiting for browser sign-in 1>&2; sleep 30".into(),
+                ],
+            )
+        }
+    }
+
+    #[test]
+    fn a_hung_plugin_is_stopped_at_the_deadline_and_its_stderr_is_kept() {
+        let (command, args) = hanging_plugin();
+        let spec = ExecSpec {
+            command,
+            args,
+            interactive_mode: "IfAvailable".into(),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let error = run_with_budget(&spec, Duration::from_millis(400), None).expect_err("hung");
+        let message = error.to_string();
+        assert!(error.timed_out(), "{message}");
+        assert!(!error.cancelled(), "{message}");
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+        assert!(message.contains("did not answer within 400 ms and was stopped"), "{message}");
+        assert!(message.contains("waiting for browser sign-in"), "{message}");
+    }
+
+    #[test]
+    fn a_cancelled_plugin_is_stopped_before_its_deadline() {
+        let (command, args) = hanging_plugin();
+        let spec = ExecSpec {
+            command,
+            args,
+            interactive_mode: "IfAvailable".into(),
+            ..Default::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let started = Instant::now();
+        let watcher = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let error = run_with_budget(&spec, Duration::from_secs(30), Some(&cancel)).expect_err("cancelled");
+        let _ = watcher.join();
+        assert!(error.cancelled(), "{error}");
+        assert!(!error.timed_out(), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+        assert!(error.to_string().contains("connection closed"), "{error}");
     }
 }

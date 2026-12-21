@@ -33,6 +33,13 @@ pub enum ClientError {
     /// A watch was started from a resource version the server no longer keeps.
     /// The caller must relist before watching again.
     Gone(String),
+    /// An exec credential plugin did not answer within its deadline and was
+    /// stopped. Kept apart from `Config` because a cold-start timeout is the
+    /// one credential failure that a fresh attempt can plausibly cure.
+    ExecTimeout(String),
+    /// The connection was closed while an exec plugin was running, so the
+    /// plugin was stopped. Not a failure of the plugin or the context.
+    Cancelled(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -42,7 +49,22 @@ impl std::fmt::Display for ClientError {
             ClientError::Transport(what) => write!(f, "transport: {what}"),
             ClientError::Api(what) => write!(f, "api: {what}"),
             ClientError::Gone(what) => write!(f, "api: gone: {what}"),
+            ClientError::ExecTimeout(what) => write!(f, "api: {what}"),
+            ClientError::Cancelled(what) => write!(f, "api: {what}"),
         }
+    }
+}
+
+impl ClientError {
+    /// Whether the credential plugin was stopped at its deadline. Callers may
+    /// retry these; other errors are terminal for the attempt.
+    pub fn is_exec_timeout(&self) -> bool {
+        matches!(self, ClientError::ExecTimeout(_))
+    }
+
+    /// Whether the attempt ended because the connection was closed.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, ClientError::Cancelled(_))
     }
 }
 
@@ -159,8 +181,9 @@ impl Auth {
                 Ok(())
             }
             Err(error) => {
-                *self.last_error.lock() = Some(error.clone());
-                Err(ClientError::Config(error))
+                let message = error.to_string();
+                *self.last_error.lock() = Some(message.clone());
+                Err(classify_exec_error(message, error.timed_out(), error.cancelled()))
             }
         }
     }
@@ -267,6 +290,16 @@ impl Clone for KubeClient {
 
 impl KubeClient {
     pub fn from_context(context: &KubeContext) -> Result<KubeClient, ClientError> {
+        Self::from_context_with_cancel(context, None)
+    }
+
+    /// Build a client for `context`, passing `cancel` to the exec credential
+    /// plugin so closing the connection stops a running CLI instead of leaving
+    /// it to finish on its own.
+    pub fn from_context_with_cancel(
+        context: &KubeContext,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<KubeClient, ClientError> {
         if context.server.trim().is_empty() {
             return Err(ClientError::Config(format!(
                 "context `{}` has no server",
@@ -286,7 +319,7 @@ impl KubeClient {
             )));
         }
 
-        let mut material = resolve_credentials(context)?;
+        let mut material = resolve_credentials(context, cancel)?;
         // The identity goes into the TLS configuration; the rest stays in `Auth`
         // so a rotated token can be adopted without rebuilding the agent.
         let identity = material.identity.take();
@@ -840,10 +873,25 @@ fn tls_config(
 /// token (inline, from `tokenFile`, or left behind by an `auth-provider`), then
 /// basic auth. A context with none of these is allowed to try anonymously — the
 /// cluster may genuinely allow it — and a 401 then says exactly that.
-fn resolve_credentials(context: &KubeContext) -> Result<Material, ClientError> {
+fn classify_exec_error(message: String, timed_out: bool, cancelled: bool) -> ClientError {
+    if cancelled {
+        ClientError::Cancelled(message)
+    } else if timed_out {
+        ClientError::ExecTimeout(message)
+    } else {
+        ClientError::Config(message)
+    }
+}
+
+fn resolve_credentials(
+    context: &KubeContext,
+    cancel: Option<&AtomicBool>,
+) -> Result<Material, ClientError> {
     if let Some(spec) = &context.exec {
-        let credential = exec::run(spec)
-            .map_err(|error| ClientError::Config(format!("context `{}`: {error}", context.name)))?;
+        let credential = exec::run_with_budget(spec, exec::timeout(), cancel).map_err(|error| {
+            let message = format!("context `{}`: {error}", context.name);
+            classify_exec_error(message, error.timed_out(), error.cancelled())
+        })?;
         let identity = identity_from_exec(&credential, context)?;
         return Ok(Material {
             token: credential.token,

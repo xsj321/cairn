@@ -304,17 +304,83 @@ pub fn spawn(info: ClusterInfo, context: KubeContext) -> ClusterHandle {
 /// are not retried: nothing about them changes by waiting.
 const CONNECT_RETRIES: u32 = 5;
 
+/// Extra attempts granted to an exec credential plugin that was stopped at its
+/// deadline. A cold-start timeout on the first context is often cured because
+/// the CLI's own caches are warm by the second run; a plugin that is genuinely
+/// stuck is still bounded by the attempt count.
+const CREDENTIAL_RETRIES: u32 = 2;
+
+/// Breathing room before restarting a plugin that just timed out, so a first
+/// start that is nearly finished is not interrupted twice.
+const CREDENTIAL_RETRY_DELAY: Duration = Duration::from_millis(750);
+
+enum CredentialAttempt<T> {
+    Acquired(T),
+    Failed(String),
+    Stopped,
+}
+
+/// Run `attempt` until it yields a client, the connection is closed, or the
+/// error is one that waiting cannot change. Only deadline stops are retried:
+/// bad configuration, a plugin that exited with an error, or a missing binary
+/// are reported at once. `on_retry` sees the interim notice while the user is
+/// still waiting, so the UI can say that a slow plugin is being given another
+/// chance instead of showing a final failure.
+fn with_credential_retries<T>(
+    stop: &AtomicBool,
+    mut on_retry: impl FnMut(&str),
+    mut attempt: impl FnMut() -> Result<T, ClientError>,
+) -> CredentialAttempt<T> {
+    for retry in 0..=CREDENTIAL_RETRIES {
+        if stop.load(Ordering::Relaxed) {
+            return CredentialAttempt::Stopped;
+        }
+        match attempt() {
+            Ok(value) => return CredentialAttempt::Acquired(value),
+            Err(error) if error.is_cancelled() => return CredentialAttempt::Stopped,
+            Err(error) if error.is_exec_timeout() && retry < CREDENTIAL_RETRIES => {
+                on_retry(&format!(
+                    "{error} (retry {}/{CREDENTIAL_RETRIES})",
+                    retry + 1
+                ));
+                sleep_interruptible(stop, CREDENTIAL_RETRY_DELAY);
+            }
+            Err(error) => return CredentialAttempt::Failed(error.to_string()),
+        }
+    }
+    unreachable!("every iteration returns on its last attempt")
+}
+
 fn connect(handle: ClusterHandle, context: KubeContext, store: Arc<Store>, stop: Arc<AtomicBool>) {
-    let client = match KubeClient::from_context(&context) {
-        Ok(client) => Arc::new(client),
-        Err(error) => {
+    // Switching clusters runs the new context's exec plugin while the old
+    // cluster is still visible. A cold CLI can exceed one deadline; the
+    // attempt wrapper retries only that case, while stop closes the window on
+    // a plugin that is still running.
+    let attempt = with_credential_retries(
+        &stop,
+        |notice| handle.mark_failed(notice.to_string(), 0),
+        || KubeClient::from_context_with_cancel(&context, Some(&stop)),
+    );
+    let client = match attempt {
+        CredentialAttempt::Acquired(client) => Arc::new(client),
+        CredentialAttempt::Stopped => return,
+        CredentialAttempt::Failed(message) => {
             // A local failure: no credential, a certificate that will not parse,
-            // a plugin that refused. Retrying cannot change it, so the thread
-            // ends here and the reason stays on the handle.
-            handle.mark_failed(error.to_string(), 0);
+            // a plugin that refused, or one that stayed stuck through every
+            // attempt. The reason stays on the handle.
+            handle.mark_failed(message, 0);
             return;
         }
     };
+    {
+        // The credential came through; drop the interim retry notice before
+        // the first sync so a slow connect does not keep showing a stale error.
+        let mut status = handle.status();
+        if status.error.is_some() {
+            status.error = None;
+            handle.set_status(status);
+        }
+    }
     handle.attach_client(client.clone());
     if stop.load(Ordering::Relaxed) {
         return;
@@ -615,5 +681,127 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         watcher.join().expect("watcher");
         server.join().expect("server");
+    }
+
+    #[test]
+    fn credential_deadline_stops_are_retried_until_a_client_is_ready() {
+        use std::sync::atomic::AtomicU32;
+
+        use crate::client::ClientError;
+
+        let stop = AtomicBool::new(false);
+        let attempts = AtomicU32::new(0);
+        let mut notices: Vec<String> = Vec::new();
+        let outcome = with_credential_retries::<&'static str>(
+            &stop,
+            |notice| notices.push(notice.to_string()),
+            || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt < 2 {
+                    Err(ClientError::ExecTimeout(
+                        "exec plugin `aws` did not answer within 60 s and was stopped".into(),
+                    ))
+                } else {
+                    Ok("client")
+                }
+            },
+        );
+        assert!(matches!(outcome, CredentialAttempt::Acquired("client")));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(notices.len(), 2);
+        assert!(notices[0].contains("retry 1/2"), "{notices:?}");
+        assert!(notices[1].contains("retry 2/2"), "{notices:?}");
+    }
+
+    #[test]
+    fn credential_configuration_errors_are_not_retried() {
+        use std::sync::atomic::AtomicU32;
+
+        use crate::client::ClientError;
+
+        let stop = AtomicBool::new(false);
+        let attempts = AtomicU32::new(0);
+        let mut notices = 0u32;
+        let outcome = with_credential_retries::<&'static str>(
+            &stop,
+            |_| notices += 1,
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(ClientError::Config("context `prod`: no such context".into()))
+            },
+        );
+        match outcome {
+            CredentialAttempt::Failed(message) => {
+                assert!(message.contains("no such context"), "{message}");
+            }
+            _ => panic!("a configuration error must not be retried"),
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(notices, 0);
+    }
+
+    #[test]
+    fn credential_timeouts_are_bounded_and_reported_after_the_last_attempt() {
+        use std::sync::atomic::AtomicU32;
+
+        use crate::client::ClientError;
+
+        let stop = AtomicBool::new(false);
+        let attempts = AtomicU32::new(0);
+        let mut notices = 0u32;
+        let outcome = with_credential_retries::<&'static str>(
+            &stop,
+            |_| notices += 1,
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(ClientError::ExecTimeout(
+                    "context `prod`: exec plugin `aws` did not answer within 60 s and was stopped"
+                        .into(),
+                ))
+            },
+        );
+        match outcome {
+            CredentialAttempt::Failed(message) => {
+                assert!(message.contains("did not answer within 60 s"), "{message}");
+            }
+            _ => panic!("repeated timeouts must end in a reported failure"),
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), CREDENTIAL_RETRIES + 1);
+        assert_eq!(notices, CREDENTIAL_RETRIES);
+    }
+
+    #[test]
+    fn a_closed_connection_stops_credential_attempts_immediately() {
+        use std::sync::atomic::AtomicU32;
+
+        use crate::client::ClientError;
+
+        let stop = AtomicBool::new(true);
+        let attempts = AtomicU32::new(0);
+        let outcome = with_credential_retries::<&'static str>(
+            &stop,
+            |_| {},
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Ok("client")
+            },
+        );
+        assert!(matches!(outcome, CredentialAttempt::Stopped));
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+        let stop = AtomicBool::new(false);
+        let attempts = AtomicU32::new(0);
+        let outcome = with_credential_retries::<&'static str>(
+            &stop,
+            |_| {},
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(ClientError::Cancelled(
+                    "exec plugin `aws` was stopped because the connection closed".into(),
+                ))
+            },
+        );
+        assert!(matches!(outcome, CredentialAttempt::Stopped));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }
