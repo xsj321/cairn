@@ -136,6 +136,9 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   `auth-provider`, and `exec` plugins (`aws eks get-token`, `gke-gcloud-auth-plugin`,
   `kubelogin`, `oidc-login`), with tokens refreshed when they expire. Extra files can be
   added in Settings, and they are read before `KUBECONFIG` and `~/.kube/config`.
+- A plugin installed through Scoop also works when Cairn inherited Windows RedirectionGuard:
+  if the Scoop shim cannot traverse its `current` junction, Cairn resolves the junction and
+  runs the shim's target directly.
 - API discovery, so CRDs appear in the Catalog next to built-in types and can be listed and
   synced.
 - Per-kind Kubernetes watches with `resourceVersion` cursors, `410 Gone` relist and an honest
@@ -357,7 +360,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-237 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+241 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and

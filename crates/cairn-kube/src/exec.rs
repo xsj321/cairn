@@ -63,14 +63,52 @@ pub fn run(spec: &ExecSpec) -> Result<ExecCredential, String> {
         ));
     }
 
+    match run_program(spec, std::path::Path::new(&spec.command), &[], &[]) {
+        Ok(credential) => Ok(credential),
+        Err(first) => {
+            // Scoop's shims launch the versioned app through a `current`
+            // junction created by a non-elevated user. A Cairn process that
+            // inherited RedirectionGuard cannot traverse that junction, so
+            // the shim fails before the vendor CLI runs even though the same
+            // command works in a normal shell. Resolve the shim file's target
+            // and run it directly; the normal path above stays unchanged when
+            // the shim is healthy.
+            #[cfg(windows)]
+            if scoop::is_shim_failure(&first) {
+                if let Some(target) = scoop::resolve(&spec.command) {
+                    return run_program(spec, &target.program, &target.args, &target.env)
+                        .map_err(|retry| {
+                            format!(
+                                "{first}; retrying the Scoop shim target `{}` directly also \
+                                 failed: {retry}",
+                                target.program.display()
+                            )
+                        });
+                }
+            }
+            Err(first)
+        }
+    }
+}
+
+fn run_program(
+    spec: &ExecSpec,
+    program: &std::path::Path,
+    extra_args: &[String],
+    extra_env: &[(String, String)],
+) -> Result<ExecCredential, String> {
     let info = exec_info(spec);
-    let mut command = Command::new(&spec.command);
+    let mut command = Command::new(program);
     command
+        .args(extra_args)
         .args(&spec.args)
         .env("KUBERNETES_EXEC_INFO", &info)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
     for (name, value) in &spec.env {
         command.env(name, value);
     }
@@ -294,6 +332,275 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day as i64 - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+/// Windows Scoop shims and inherited RedirectionGuard.
+///
+/// Scoop installs each app in a versioned directory and exposes it through a
+/// `current` junction (a reparse point created by a non-elevated user). Its
+/// `*.exe` shim parses a sibling `*.shim` file and launches the target through
+/// that junction. Windows processes can inherit `EnforceRedirectionTrust`
+/// (RedirectionGuard), which forbids traversing a non-admin junction; the shim
+/// then prints "Shim: Could not create process with command ..." and exits 1
+/// before the vendor CLI runs. A normal shell, and Freelens, work because they
+/// did not inherit that mitigation.
+///
+/// Resolving the shim's target through the reparse point itself does not
+/// traverse the junction (`read_link` opens the link, not the destination), so
+/// running the target directly restores the credential plugin without
+/// weakening the process mitigation. This path only runs after the normal
+/// plugin invocation already failed with the shim's own diagnostic.
+#[cfg(windows)]
+mod scoop {
+    use std::path::{Path, PathBuf};
+
+    pub(super) struct Target {
+        pub(super) program: PathBuf,
+        pub(super) args: Vec<String>,
+        pub(super) env: Vec<(String, String)>,
+    }
+
+    pub(super) fn is_shim_failure(error: &str) -> bool {
+        error.contains("Shim: Could not create process with command")
+    }
+
+    pub(super) fn resolve(command: &str) -> Option<Target> {
+        let exe = find_executable(command)?;
+        let shim_path = resolve_links(&exe.with_extension("shim"));
+        let source = std::fs::read_to_string(&shim_path).ok()?;
+        let shim_dir = shim_path
+            .parent()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let mut target = parse(&source, &shim_dir)?;
+        target.program = resolve_links(&target.program);
+        if !target.program.is_file() {
+            return None;
+        }
+        Some(target)
+    }
+
+    fn find_executable(command: &str) -> Option<PathBuf> {
+        let raw = Path::new(command);
+        if raw.components().count() > 1 || raw.is_absolute() {
+            return executable_candidates(raw)
+                .into_iter()
+                .find(|path| path.is_file());
+        }
+        let path = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path) {
+            if let Some(found) = executable_candidates(&dir.join(raw))
+                .into_iter()
+                .find(|path| path.is_file())
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn executable_candidates(path: &Path) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        if path.extension().is_none() {
+            let mut exe = path.as_os_str().to_os_string();
+            exe.push(".exe");
+            candidates.push(PathBuf::from(exe));
+        }
+        candidates.push(path.to_path_buf());
+        candidates
+    }
+
+    fn parse(source: &str, shim_dir: &str) -> Option<Target> {
+        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+        let mut program = None;
+        let mut args = Vec::new();
+        let mut env = Vec::new();
+        for line in source.lines() {
+            let Some((name, value)) = line.split_once(" = ") else {
+                continue;
+            };
+            match name {
+                "path" => {
+                    let expanded = expand_env_vars(value);
+                    let trimmed = expanded.trim();
+                    let unquoted = trimmed
+                        .strip_prefix('"')
+                        .and_then(|text| text.strip_suffix('"'))
+                        .unwrap_or(trimmed);
+                    if !unquoted.is_empty() {
+                        program = Some(PathBuf::from(unquoted));
+                    }
+                }
+                "args" => {
+                    let expanded = expand_env_vars(value).replace("%~dp0", shim_dir);
+                    args = split_args(&expanded);
+                }
+                "" => {}
+                name => env.push((name.to_string(), expand_env_vars(value))),
+            }
+        }
+        Some(Target {
+            program: program?,
+            args,
+            env,
+        })
+    }
+
+    fn expand_env_vars(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('%') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('%') else {
+                out.push_str(&rest[start..]);
+                return out;
+            };
+            let name = &after[..end];
+            if name.is_empty() {
+                out.push_str("%%");
+            } else if let Ok(value) = std::env::var(name) {
+                out.push_str(&value);
+            } else {
+                out.push('%');
+                out.push_str(name);
+                out.push('%');
+            }
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn split_args(text: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut has_token = false;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    has_token = true;
+                }
+                '\\' if in_quotes && chars.peek() == Some(&'"') => {
+                    current.push('"');
+                    chars.next();
+                    has_token = true;
+                }
+                ch if ch.is_whitespace() && !in_quotes => {
+                    if has_token {
+                        args.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                }
+                ch => {
+                    current.push(ch);
+                    has_token = true;
+                }
+            }
+        }
+        if has_token {
+            args.push(current);
+        }
+        args
+    }
+
+    fn resolve_links(path: &Path) -> PathBuf {
+        let mut current = path.to_path_buf();
+        for _ in 0..16 {
+            let mut replacement = None;
+            let mut prefix = PathBuf::new();
+            for component in current.components() {
+                prefix.push(component.as_os_str());
+                if let Ok(link) = std::fs::read_link(&prefix) {
+                    let rest = current.strip_prefix(&prefix).unwrap_or_else(|_| Path::new(""));
+                    let mut combined = strip_verbatim(link);
+                    combined.push(rest);
+                    replacement = Some(combined);
+                    break;
+                }
+            }
+            match replacement {
+                Some(next) => current = next,
+                None => break,
+            }
+        }
+        current
+    }
+
+    fn strip_verbatim(path: PathBuf) -> PathBuf {
+        let Some(text) = path.to_str() else {
+            return path;
+        };
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+        path
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::Command;
+
+        #[test]
+        fn parses_a_scoop_shim_file() {
+            let shim = "path = \"C:\\Tools\\aws\\current\\aws.exe\"\n\
+                        args = --flag \"two words\" %~dp0x\n\
+                        AWS_PROFILE = staging\n";
+            let target = parse(shim, "C:\\Tools\\shims").expect("shim");
+            assert_eq!(target.program, PathBuf::from("C:\\Tools\\aws\\current\\aws.exe"));
+            assert_eq!(target.args, vec!["--flag", "two words", "C:\\Tools\\shimsx"]);
+            assert_eq!(target.env, vec![("AWS_PROFILE".into(), "staging".into())]);
+        }
+
+        #[test]
+        fn splits_quoted_arguments() {
+            assert_eq!(split_args(" --x \"a b\" plain "), vec!["--x", "a b", "plain"]);
+            assert!(split_args("   ").is_empty());
+        }
+
+        #[test]
+        fn recognizes_the_shim_diagnostic() {
+            let error = "exec plugin `aws` exited with 1: Shim: Could not determine if target is a GUI app. \
+                         Assuming console.\nShim: Could not create process with command 'C:\\...\\aws.exe'.";
+            assert!(is_shim_failure(error));
+            assert!(!is_shim_failure("exec plugin `aws` exited with 1: Unable to locate credentials"));
+        }
+
+        #[test]
+        fn resolves_a_current_junction_without_traversing_it() {
+            let root = std::env::temp_dir().join(format!(
+                "cairn-scoop-junction-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let real = root.join("apps").join("aws").join("2.44.5");
+            std::fs::create_dir_all(&real).expect("real dir");
+            let exe = real.join("aws.exe");
+            std::fs::write(&exe, b"stub").expect("stub exe");
+            let current = root.join("apps").join("aws").join("current");
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&current)
+                .arg(&real)
+                .status()
+                .expect("mklink");
+            assert!(status.success(), "mklink /J failed");
+            let resolved = resolve_links(&current.join("aws.exe"));
+            assert_eq!(resolved, exe);
+            let _ = Command::new("cmd")
+                .args(["/C", "rmdir"])
+                .arg(&current)
+                .status();
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
 }
 
 #[cfg(test)]
