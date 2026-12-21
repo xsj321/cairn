@@ -123,6 +123,8 @@ Key 不在这个文件里。
   以及 `exec` 插件（`aws eks get-token`、`gke-gcloud-auth-plugin`、`kubelogin`、`oidc-login`），
   token 过期会自动刷新。设置里可以额外指定 kubeconfig 文件，它们先于 `KUBECONFIG`
   与 `~/.kube/config` 读取。
+- 通过 Scoop 安装的插件在 Cairn 继承 Windows RedirectionGuard 时也能工作：如果 Scoop shim
+  无法穿过 `current` 联接点，Cairn 会解析该联接点并直接运行 shim 的目标程序。
 - API discovery：CRD 与内置类型一起出现在 Catalog 里，可以列出、可以同步。
 - 每种资源独立 Kubernetes watch，带 `resourceVersion` 游标；`410 Gone` 自动重新 list，服务器或
   代理不支持 watch 时如实降级为轮询。Store 按身份、类型、命名空间、owner 和 node 建索引，
@@ -304,7 +306,7 @@ Cairn 宁愿说「未实现」，也不伪造结果：
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-工作区共 237 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
+工作区共 241 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
 reconciliation 不动点、hot swap 回滚）、Kubernetes 客户端对本地 HTTP 服务器的行为
 （list 解析、CRD discovery、指标折算、凭据与 401 路径）、组件边界（key 命名、schema 校验、
 能力拒绝、原生与 WASM 加载器、信任策略）、AI sidecar 协议，以及 UI 的纯函数。
